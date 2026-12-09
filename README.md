@@ -10,14 +10,6 @@
 
 <p align="center"><b>Windows</b> &nbsp; / &nbsp; <b>Free creative tools</b> &nbsp; / &nbsp; <b>Native or Chrome editors</b></p>
 
-$$
-\begin{gathered}
-\color{red}{\textbf{To PGG: KFPS does not condone or enable cheating}}\\
-\color{red}{\textbf{or the theft of user-generated content, and great care}}\\
-\color{red}{\textbf{has gone into implementing safeguards to prevent}}\\
-\color{red}{\textbf{either from happening, even unintentionally.}}
-\end{gathered}
-$$
 
 Turn images into Forza vinyls, draw your own artwork, build a livery, and share what you make. **KFPS brings generation, the Vinyl Editor, Livery Studio, game transfers, and Community into one suite.**
 
