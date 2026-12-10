@@ -1103,6 +1103,7 @@ Item {
                     enabled: !fullLiveryService.running
                     text: "Review package model source"
                     iconName: "folder"
+                    toolTipText: "Review which local car model is used for this package."
                     onClicked: { morePopup.close(); fullLiveryService.reviewPackageModel() }
                 }
                 GhostButton {

@@ -58,7 +58,7 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: picker.visible
         text: "Cancel"
-        iconName: "close"
+        iconName: "chevron-left"
         onClicked: root.service.cancelModelChoice()
     }
 }

@@ -80,7 +80,7 @@ Popup {
         GhostButton {
             Layout.fillWidth: true
             text: "Cancel"
-            iconName: "close"
+            iconName: "chevron-left"
             onClicked: popup.service.cancelPackageModel()
         }
     }
