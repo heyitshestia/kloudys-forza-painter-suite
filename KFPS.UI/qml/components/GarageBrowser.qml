@@ -425,6 +425,19 @@ Item {
                         onClicked: { root.buildRequested(); root.service.openStudio() }
                     }
                     CopyText { text: root.details.owned ? "Current body build / No artwork" : "Stock body / No artwork"; color: Theme.muted }
+                    GarageModelSource {
+                        Layout.fillWidth: true
+                        visible: root.service.selectedId.length > 0
+                        service: root.service
+                        launchBusy: root.launchBusy
+                    }
+                    GhostButton {
+                        Layout.fillWidth: true
+                        visible: root.service.modelMissing
+                        text: "Link FH6 model source"
+                        iconName: "folder"
+                        onClicked: root.service.linkModelSource()
+                    }
                     KfpsComboBox {
                         id: artworkPicker
                         objectName: "garageArtworkPicker"

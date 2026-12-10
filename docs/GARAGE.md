@@ -21,7 +21,24 @@ Garage **Refresh** also revalidates catalogue inputs.
 
 If a newly added car is missing, check that KFPS is linked to the updated FH6
 installation, then refresh. Different installed copies can contain different
-cars. KFPS does not combine assets from those installations.
+cars. The Garage catalogue still describes the linked installation. Model
+discovery for a 3D Preview or Studio launch also checks the configured Studio
+game and known local Steam and Xbox installation layouts. It uses one source
+for the launch; it does not merge installations or change the linked folder.
+
+An exact car ID and, when supplied, model code are required. KFPS checks for a
+readable scene, referenced body geometry, and livery projection before choosing
+an archive. A single valid source, a matching package archive fingerprint, or
+copies with identical member names and contents need no prompt. Repacking the
+same files with different ZIP timestamps or compression is not a new model.
+
+If sources differ, select one in the model chooser. The selected entry shows
+the game, known year (or the archive's year code), and local file path.
+**Remember for this car** applies to the checked source set. A changed, added,
+or removed candidate invalidates that decision. Use **Review model source** in
+My Cars or **More > Review package model source** for a package. If no readable
+source matches, link an installation that contains the car and retry. Choosing
+a model does not make private or unsupported package artwork editable.
 
 ## Finding Cars And Artwork
 

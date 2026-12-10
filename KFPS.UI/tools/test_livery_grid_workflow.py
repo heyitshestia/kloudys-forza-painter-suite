@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
 import traceback
 from unittest.mock import patch
+import zipfile
 
 UI = Path(__file__).resolve().parents[1]
 ROOT = UI.parent
-sys.path[:0] = [str(UI), str(UI / "src"), str(ROOT)]
+sys.path[:0] = [str(UI), str(UI / "src"), str(ROOT), str(UI / "tests")]
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["QT_QUICK_BACKEND"] = "software"
 os.environ["QSG_RHI_BACKEND"] = "software"
@@ -25,7 +28,10 @@ from PySide6.QtQml import QQmlEngine, QQmlExpression
 from PySide6.QtTest import QTest
 
 from kfps_ui.app_paths import AppPaths
+from kfps_ui.experimental.full_livery import jobs, operations
 from kfps_ui.full_livery_service import FullLiveryService
+from model_archive_fixture import write_model
+from tools.livery.package import PACKAGE_FORMAT
 import app as application
 
 
@@ -63,6 +69,11 @@ def main() -> int:
         shutil.copy2(ROOT / "VERSION", isolated / "VERSION")
         paths = AppPaths(isolated, UI, UI / "qml", UI / "assets",
                          isolated / "runtime", Path(sys.executable))
+        linked_game = isolated / "fixture-game"
+        exact_game = isolated / "exact-game"
+        write_model(linked_game / "media/Cars", "AAA_FIRST", 1296)
+        write_model(linked_game / "media/Cars", "TEST_CAR", 1297)
+        exact_archive = write_model(exact_game / "media/Cars", "TEST_CAR", 1296)
         samples = []
         if options.thumbnail_root:
             for container in sorted(options.thumbnail_root.glob("Livery_*")):
@@ -154,6 +165,33 @@ def main() -> int:
             def apply_rows(values):
                 service._apply_result({"kind": "scan", "ok": True, "payload": {"rows": values}})
 
+            def finish_studio_preflight(start, studio_launch, previous_calls, package):
+                studio_launch.assert_not_called()
+                assert start.call_count == previous_calls + 1
+                call = start.call_args
+                operation, payload = call.args
+                assert operation == "resolve-package-model" and call.kwargs["kind"] == "studio-model"
+                assert (payload["package_path"], payload["car_id"], payload["expected_model_code"],
+                        payload["game_folder"]) == (str(package), 1296, "TEST_CAR", str(linked_game))
+                request = {"operation": operation, "payload": payload, "paths": {
+                    **service._experiment_paths.as_worker_payload(), "app_root": str(isolated),
+                    "inspector_root": str(isolated / "tools/livery-inspector")}}
+                with patch.object(operations, "model_sources", return_value=(("Exact fixture", exact_game),)):
+                    result = jobs.execute_operation(request, threading.Event())
+                expected = {"state": "ready", "car_id": 1296, "model_code": "TEST_CAR", "game_root": str(exact_game),
+                            "archive_sha256": hashlib.sha256(exact_archive.read_bytes()).hexdigest()}
+                digest = hashlib.sha256(package.read_bytes()).hexdigest()
+                assert result["model_decision"] == expected and result["package_hash"] == digest
+                service._tasks.stateChanged.emit()
+                service._tasks.completed.emit({"ok": True, "kind": call.kwargs["kind"], "value": result,
+                                               **call.kwargs["metadata"]})
+                studio_launch.assert_called_once()
+                queued = studio_launch.call_args.kwargs
+                assert queued["target"] == editor._launch_package_studio_worker
+                path, _theme, source, package_hash = queued["args"]
+                assert (path, source, package_hash) == (str(package), expected, digest)
+                assert start.call_count == previous_calls + 1, "Studio handoff queued another livery worker"
+
             def image_status(item):
                 expression = QQmlExpression(QQmlEngine.contextForObject(item), item, "Number(status)")
                 value, undefined = expression.evaluate()
@@ -184,6 +222,8 @@ def main() -> int:
                         assert page.property("wide"), "Desktop test requires the wide details layout"
                         assert not any(item.objectName() == "liveryWipPreviewOverlay" and item.isVisible()
                                        for item in items()), "Blocking first-use overlay remains"
+                        click("garageSavedLiveriesTab")
+                        yield 100
                         apply_rows(rows)
                         yield 800
                         grid = find("liveryThumbnailGrid")
@@ -211,7 +251,7 @@ def main() -> int:
                         start.assert_not_called()
                         results["cases"].append("Arrow/Home/End navigation synchronizes selection without rendering")
                         assert not find("openSelectedLiveryPreviewButton").isEnabled()
-                        service._game_folder = str(isolated / "fixture-game")
+                        service._game_folder = str(linked_game)
                         service.changed.emit()
                         yield 100
                         capture(f"grid-desktop-{window.width()}x{window.height()}")
@@ -263,7 +303,12 @@ def main() -> int:
                             assert export_jobs.call_count == 1
                             assert export_jobs.call_args.args[0] == "export-package"
                             package = Path(export_jobs.call_args.args[1]["output"])
-                            package.write_bytes(b"simulated export-worker result")
+                            # The model preflight reads this manifest; no artwork decoder or Studio is started.
+                            with zipfile.ZipFile(package, "w") as archive:
+                                archive.writestr("manifest.json", json.dumps({
+                                    "format": PACKAGE_FORMAT, "format_version": 1,
+                                    "vehicle": {"car_id": 1296, "model_code": "TEST_CAR"},
+                                    "livery": {"target_car_id": 1296}}))
                             service._apply_result({"ok": True, "kind": "export", "payload": {"path": str(package)}})
                             yield 100
                             assert export_jobs.call_count == 2
@@ -346,10 +391,8 @@ def main() -> int:
                             assert button.mapToScene(QPointF(0, 0)).y() >= preview_button.mapToScene(QPointF(0, preview_button.height())).y()
                             click(button)
                             yield 100
-                            assert studio_launch.call_count == 1
-                            assert studio_launch.call_args.kwargs["args"][0] == str(package)
+                            finish_studio_preflight(start, studio_launch, calls_before_browse, package)
                             assert not button.isEnabled() and page.property("showGallery")
-                            assert start.call_count == calls_before_browse
                             editor._finish_studio_launch(False, "Package contains an unsupported decal; nothing was replaced.")
                             yield 100
                             assert find("liveryStudioPackageStatus").isVisible()
@@ -450,10 +493,10 @@ def main() -> int:
                                 yield 100
                                 assert "Package details" in [item.property("text") for item in items()]
                                 with patch.object(editor, "_start_thread") as studio_launch:
+                                    before_compact_launch = start.call_count
                                     click("openSelectedLiveryStudioButton")
                                     yield 100
-                                    assert studio_launch.call_count == 1
-                                    assert studio_launch.call_args.kwargs["args"][0] == str(package)
+                                    finish_studio_preflight(start, studio_launch, before_compact_launch, package)
                                     assert not any(item.objectName() == "openSelectedLiveryStudioButton"
                                                    and item.isVisible() for item in items())
                                     editor._finish_studio_launch(False, "Compact package validation failed; nothing was replaced.")
@@ -728,6 +771,7 @@ def main() -> int:
             with patch.object(AppPaths, "discover", return_value=paths), \
                     patch.object(FullLiveryService, "scanSaves"), \
                     patch.object(FullLiveryService, "refreshPackages"), \
+                    patch("kfps_ui.garage_service.discover_accounts", return_value=[]), \
                     patch("kfps_ui.full_livery_service.discover_fh6_game_folder", return_value=None), \
                     patch.object(application, "install_development_harness", side_effect=install):
                 code = application.main()

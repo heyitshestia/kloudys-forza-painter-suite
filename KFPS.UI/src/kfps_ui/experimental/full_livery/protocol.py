@@ -20,6 +20,7 @@ OPERATIONS = {
     "install-package",
     "resolve-install-destination",
     "prepare-mesh",
+    "resolve-package-model",
     "prepare-garage",
     "clear-cache",
 }

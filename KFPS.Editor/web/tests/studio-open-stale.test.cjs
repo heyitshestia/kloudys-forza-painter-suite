@@ -11,7 +11,7 @@ function fixture({count=3,staleAt=Infinity,disposed=false}={}){
   let current=true;
   const canvas=()=>({width:1,height:1,getContext:()=>({})});
   const context=vm.createContext({File,JSON,Map,crypto,structuredClone,
-    requirePreview(){calls.push('preview');},validateProject:value=>value,validatePartConfiguration:()=>({}),serializeProject:JSON.stringify,
+    cancelPendingArtworkExport(){calls.push('cancelExport');},requirePreview(){calls.push('preview');},validateProject:value=>value,validatePartConfiguration:()=>({}),serializeProject:JSON.stringify,
     config:{vehicle:next.vehicle,sections:[{section:'Top'}]},activeQuality:'balanced',maskImageCount:()=>0,sectionCanvases:new Map(),previewSectionCount:()=>1,
     hasMasks:()=>false,qualityCapacity:()=>({allowed:true}),requireQualityCapacity:()=>({paint:[2,1],canvasGpu:1}),
     document:{createElement:canvas},currentVehicleParts:()=>({}),paintSection(){},updatePaintCanvas(){},
@@ -34,6 +34,7 @@ test('superseded during rasterization stops before next source and releases only
   const h=fixture({staleAt:1});await assert.rejects(h.run(),/Nothing was opened/);
   assert.equal(h.calls.filter(v=>v==='raster').length,1);assert.deepEqual(h.closed,[0]);
   assert.equal(h.context.project,h.old);assert(!h.calls.includes('parts'));assert(h.context.images.has('old'));
+  assert(!h.calls.includes('cancelExport'));
 });
 test('superseded at the last source cannot commit and releases every staged preview',async()=>{
   const h=fixture({staleAt:3});await assert.rejects(h.run(),/Nothing was opened/);
@@ -45,4 +46,5 @@ test('closed editor does not start work',async()=>{
 test('current package commits all previews atomically and frees the old preview',async()=>{
   const h=fixture();assert.equal(await h.run(),true);assert.deepEqual(JSON.parse(JSON.stringify(h.context.project)),h.next);
   assert.deepEqual(h.closed,['old']);assert.equal(h.context.images.size,3);assert(h.calls.includes('parts'));
+  assert(h.calls.includes('cancelExport'));
 });

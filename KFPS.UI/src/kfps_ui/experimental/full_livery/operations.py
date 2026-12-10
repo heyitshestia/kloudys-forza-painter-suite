@@ -9,6 +9,7 @@ import time
 import zipfile
 
 import psutil
+from tools.livery.model_discovery import installed_game_sources
 
 
 def studio_package(app_root):
@@ -57,9 +58,94 @@ def studio_module(app_root, module):
     return importlib.import_module('kfps_livery_lab.' + module)
 
 
+def _studio_game_source(app_root):
+    """Only consider a local config for this installation; never start/discover a session."""
+    try:
+        config = studio_package(app_root) / 'settings/local-launch.json'
+        if any(p.is_symlink() or p.is_junction() for p in (config, config.parent)):
+            return ()
+        with config.open('rb') as stream:
+            data = stream.read(65537)
+        value = json.loads(data) if len(data) <= 65536 else None
+        if (not isinstance(value, dict) or not isinstance(value.get('gameRoot'), str)
+                or not Path(value['gameRoot']).is_absolute()
+                or Path(value.get('kfpsRoot', app_root)).resolve() != Path(app_root).resolve()):
+            return ()
+        return (('Studio game', value['gameRoot']),)
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, TypeError, RecursionError):
+        return ()
+
+
+def model_sources(app_root):
+    return (*_studio_game_source(app_root), *installed_game_sources())
+
+
+def _package_model(paths, payload, cancel):
+    from tools.livery.model_discovery import ModelChoiceRequired, ModelMissing, preference_path, resolve_model
+    game, ident = payload.get('game_folder', ''), payload.get('car_id')
+    code = payload.get('expected_model_code') or ''
+    selection = payload.get('model_selection')
+    pref = preference_path(paths.vehicle_index, game, ident, code)
+    try:
+        asset = resolve_model(game, ident, model_code=code or None, fold=True,
+                              other_games=model_sources(paths.app_root),
+                              expected_hash=payload.get('expected_archive_sha256'),
+                              cancel=cancel, preference=pref, review=payload.get('model_review') is True, selection=selection,
+                              year=payload.get('model_year'))
+    except ModelChoiceRequired as exc:
+        return None, {'state': 'choice', 'choices': list(exc.models), 'revision': exc.revision, 'details': exc.details}
+    except ModelMissing as exc:
+        return None, {'state': 'missing', 'message': str(exc)}
+    root = Path(asset.archive_path).parent
+    if root.name.casefold() != 'cars' or root.parent.name.casefold() != 'media':
+        return None, {'state': 'missing', 'message': 'Link an FH6 installation containing media/Cars.'}
+    return asset, {'state': 'ready', 'game_root': str(root.parent.parent), 'car_id': asset.car_id,
+                   'model_code': asset.model_code}
+
+
+def resolve_package_studio_model(paths, payload, cancel):
+    from ...garage_index import artwork_identity, artwork_fingerprint
+    from tools.livery.package import MAX_PACKAGE_FILES, MAX_MANIFEST_BYTES, PACKAGE_FORMAT
+    from tools.livery.model_archive import ordinary_zip, small_member
+    package = Path(payload['package_path']).absolute()
+    if (package.suffix.casefold() != '.kfpslivery' or not package.is_relative_to(paths.package_root.absolute())
+            or not paths.package_root.resolve().is_relative_to(paths.app_root.resolve())):
+        raise ValueError('Select a package from the local package library.')
+    stamp = artwork_identity(package, 'package')
+    signature = artwork_fingerprint(package, 'package', stamp, cancel)
+    if payload.get('expected_package_hash') and signature != payload['expected_package_hash']:
+        raise ValueError('The selected package changed. Select it again.')
+    # Read identity hints only. Bound the ZIP directory before allocating it;
+    # Studio still verifies the exact digest, full package and editable artwork.
+    with ordinary_zip(package, MAX_PACKAGE_FILES) as archive:
+        manifests = [info for info in archive.infolist() if info.filename == 'manifest.json']
+        if len(manifests) != 1:
+            raise ValueError('The package has no unique manifest.')
+        manifest = json.loads(small_member(archive, manifests[0], MAX_MANIFEST_BYTES))
+    if not isinstance(manifest, dict) or manifest.get('format') != PACKAGE_FORMAT or manifest.get('format_version') != 1:
+        raise ValueError('Choose a supported FH6 livery package.')
+    if artwork_identity(package, 'package') != stamp:
+        raise ValueError('The package changed during model discovery. Select it again.')
+    vehicle = manifest.get('vehicle') or {}
+    ident = (manifest.get('livery') or {}).get('target_car_id')
+    code = vehicle.get('model_code')
+    if type(ident) is not int or ident != vehicle.get('car_id') or not isinstance(code, str) or not code:
+        raise ValueError('Studio needs an exact package car identity. Use Preview or choose another package.')
+    if ident != payload['car_id'] or code != payload['expected_model_code']:
+        raise ValueError('The package identity changed. Refresh the package library and select it again.')
+    asset, decision = _package_model(paths, {**payload, 'expected_archive_sha256': vehicle.get('archive_sha256'),
+                                             'model_year': vehicle.get('year')}, cancel)
+    if asset is not None:
+        from tools.livery.model_discovery import archive_digest
+        decision['archive_sha256'] = archive_digest(asset, cancel)
+    return {'model_decision': decision, 'package_hash': signature}
+
+
 def prepare_mesh(paths, payload, cancel_event, progress=None):
     from tools.livery.package import validate_livery_inspection_artifact, _decode_livery_contract
-    from tools.livery.vehicle_assets import load_or_build_vehicle_asset_index, sha256_file
+    from tools.livery.vehicle_assets import sha256_file
     from tools.cgroup.forza_source_decoder import unwrap_forza_container, inspect_clivery_privacy
     from .jobs import _preview_target
 
@@ -76,9 +162,9 @@ def prepare_mesh(paths, payload, cancel_event, progress=None):
     game = str(payload.get('game_folder') or '')
     if progress:
         progress('Checking local car assets')
-    asset = load_or_build_vehicle_asset_index(game, paths.vehicle_index).get(car_id)
+    asset, decision = _package_model(paths, payload, cancel_event)
     if asset is None:
-        raise ValueError(f'The local FH6 installation has no car archive for target ID {car_id}.')
+        return {'model_decision': decision, 'package_id': manifest['package_id'], 'package_path': str(package)}
     warnings = []
     expected_model = str(payload.get('expected_model_code') or '')
     if expected_model and asset.model_code.casefold() != expected_model.casefold():
@@ -112,11 +198,11 @@ def prepare_mesh(paths, payload, cancel_event, progress=None):
         quality = 1
         warnings.append('Saved original vinyl resolution used because less than 2 GB of RAM was available.')
     adapter = studio_module(paths.app_root, 'readonly_prepare')
-    result = adapter.prepare_readonly(paths.app_root, Path(game), asset, package,
+    result = adapter.prepare_readonly(paths.app_root, Path(decision['game_root']), asset, package,
         quality_scale=quality, layer_provider=local_layers if can_rerender else None,
         cancel_event=cancel_event, progress=progress)
     warnings.extend(result.pop('quality_notes', []))
-    return {**result, 'package_id': manifest['package_id'], 'package_path': str(package),
+    return {**result, 'model_decision': decision, 'package_id': manifest['package_id'], 'package_path': str(package),
             'model_code': asset.model_code, 'revision_warning': '; '.join(warnings),
             'timings_seconds': {'complete': round(time.perf_counter() - started, 4)}}
 
@@ -132,7 +218,7 @@ def clear_studio_cache(app_root):
 
 
 def prepare_garage(paths, payload, cancel_event, progress=None):
-    from ...garage_index import validate_vehicle_identity, validate_body_snapshot, resolve_body_vehicle, read_json
+    from ...garage_index import GarageModelMissing, validate_vehicle_identity, validate_body_snapshot, resolve_body_vehicle, read_json
     from tools.livery.vehicle_assets import sha256_file
     started = time.perf_counter()
     identity = validate_vehicle_identity(payload.get('identity'))
@@ -141,8 +227,16 @@ def prepare_garage(paths, payload, cancel_event, progress=None):
         raise ValueError('Stock preview cannot include a fitted build.')
     snapshot = None if stock else validate_body_snapshot(payload.get('garage_build'))
     game = str(payload.get('game_folder') or '')
-    asset = resolve_body_vehicle(game, paths.vehicle_index, identity['car_id'],
-                                model_code=identity['model_code'], cancel_event=cancel_event)
+    try:
+        asset = resolve_body_vehicle(game, paths.vehicle_index, identity['car_id'],
+                                    model_code=identity['model_code'], cancel_event=cancel_event)
+        if 'model_source' in payload:
+            from tools.livery.model_discovery import source_proof
+            if source_proof(asset, cancel_event) != payload['model_source']:
+                raise GarageModelMissing('The selected model changed. Reopen this car and check its source.')
+    except GarageModelMissing as exc:
+        return {'model_decision': {'state': 'missing', 'message': str(exc)}, 'identity': identity,
+                'garage_fingerprint': 'stock' if stock else snapshot['fingerprint']}
     adapter = studio_module(paths.app_root, 'readonly_prepare')
     if cancel_event.is_set():
         raise InterruptedError('Garage build preview cancelled')

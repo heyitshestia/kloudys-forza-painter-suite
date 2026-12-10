@@ -348,17 +348,68 @@ class FH6LiveryIdentityTests(unittest.TestCase):
             root = Path(tmp)
             account = save_account(root)
             before = snapshot(account.containers)
-            real_replace = installer.os.replace
+            real_replace = installer._publish_new_directory
 
             def corrupting_replace(source, target):
                 real_replace(source, target)
                 header = Path(target) / "header"
                 header.write_bytes(header.read_bytes() + b"unexpected")
 
-            with patch.object(installer.os, "replace", side_effect=corrupting_replace):
+            with patch.object(installer, "_publish_new_directory", side_effect=corrupting_replace):
                 with self.assertRaisesRegex(installer.FullLiveryInstallError, "differs"):
                     self.install(root, account)
             self.assertEqual(before, snapshot(account.containers))
+            preserved, = (root / "backups").glob("*/failed-install/header")
+            self.assertTrue(preserved.read_bytes().endswith(b"unexpected"))
+
+    def test_last_moment_destination_collision_never_replaces_empty_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            account = save_account(root)
+            publish = installer._publish_new_directory
+            collided = []
+
+            def racing_publish(source, target):
+                target.mkdir()
+                collided.append(target)
+                publish(source, target)
+
+            with patch.object(installer, "_publish_new_directory", side_effect=racing_publish):
+                with self.assertRaises(installer.FullLiveryConcurrentChangeError):
+                    self.install(root, account)
+            self.assertEqual(1, len(collided))
+            self.assertTrue(collided[0].is_dir())
+            self.assertEqual([], list(collided[0].iterdir()))
+            self.assertFalse(list(account.containers.glob("*.tmp")))
+
+    def test_install_rechecks_reviewed_manifest_before_touching_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            account = save_account(root)
+            before = snapshot(account.containers)
+            with self.assertRaisesRegex(installer.FullLiveryInstallError, "changed after preview"):
+                self.install(root, account, reviewed_manifest="0" * 64)
+            self.assertEqual(before, snapshot(account.containers))
+            self.assertFalse((root / "backups").exists())
+
+    def test_rollback_leaves_another_writers_replacement_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            account = save_account(root)
+            witness = []
+            def swap_before_read(path):
+                destination = path.parent
+                destination.rename(root / "detached-staging")
+                destination.mkdir()
+                marker = destination / "preexisting-design"
+                marker.write_bytes(b"belongs to another writer")
+                witness.append(marker)
+                raise ValueError("simulated concurrent replacement")
+            with patch.object(installer, "unwrap_forza_container", side_effect=swap_before_read):
+                with self.assertRaisesRegex(installer.FullLiveryInstallError, "recovery record"):
+                    self.install(root, account)
+            self.assertEqual(1, len(witness))
+            self.assertEqual(b"belongs to another writer", witness[0].read_bytes())
 
     def test_no_rewrite_of_protected_source_even_if_manifest_claims_shareable(self):
         import zipfile
@@ -372,11 +423,16 @@ class FH6LiveryIdentityTests(unittest.TestCase):
             payload = bytearray(installer.unwrap_forza_container_bytes(entries["source/fh6/C_livery"], "fixture"))
             struct.pack_into("<I", payload, 8, 1)
             entries["source/fh6/C_livery"] = installer._wrap_payload(payload)
+            record = next(r for r in manifest["files"] if r["path"] == "source/fh6/C_livery")
             package = root / "protected.kfpslivery"
             with zipfile.ZipFile(package, "w") as bundle:
                 for name, data in entries.items():
                     bundle.writestr(name, data)
             with patch.object(installer, "validate_full_livery_package", return_value=manifest):
+                with self.assertRaisesRegex(installer.FullLiveryInstallError, "changed after validation"):
+                    installer.install_full_livery_package(package, scan_roots=[root],
+                        destination=account.containers, backup_root=root / "backups", expected_model_code="TEST_CAR")
+                record.update(size=len(entries[record["path"]]), sha256=installer._sha256(entries[record["path"]]))
                 with self.assertRaisesRegex(installer.FullLiveryInstallError, "not eligible"):
                     installer.install_full_livery_package(package, scan_roots=[root],
                         destination=account.containers, backup_root=root / "backups", expected_model_code="TEST_CAR")

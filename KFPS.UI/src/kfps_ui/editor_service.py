@@ -232,7 +232,8 @@ class EditorService(QObject):
 
     @Slot(str)
     @Slot(str, "QVariantMap")
-    def launchPackageInLiveryStudio(self, path, theme=None):
+    @Slot(str, "QVariantMap", "QVariantMap", str)
+    def launchPackageInLiveryStudio(self, path, theme=None, model_source=None, expected=""):
         if self._closed or self._studio_launching:
             return
         self._studio_package_path = str(path or "")
@@ -246,12 +247,14 @@ class EditorService(QObject):
             self._studio_launching = True
             self._studio_status = "Validating package artwork for Livery Studio..."
             self.changed.emit()
-            self._start_thread(target=self._launch_package_studio_worker,
-                               args=(str(candidate), snapshot), name="kfps-studio-package-launch")
+            args = (str(candidate), snapshot)
+            if model_source is not None:
+                args += (dict(model_source), expected)
+            self._start_thread(target=self._launch_package_studio_worker, args=args, name="kfps-studio-package-launch")
         except Exception as exc:
             self._finish_studio_launch(False, str(exc))
 
-    def _launch_package_studio_worker(self, path, theme):
+    def _launch_package_studio_worker(self, path, theme, model_source=None, expected=""):
         try:
             if self._cancel_event.is_set():
                 return
@@ -260,19 +263,25 @@ class EditorService(QObject):
             spec = importlib.util.spec_from_file_location("_kfps_studio_package_adapter", bridge_path)
             bridge = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(bridge)
-            request = bridge.request_for_package(candidate)
+            request = bridge.request_for_package(candidate, expected=expected) if expected else bridge.request_for_package(candidate)
             if theme:
                 request["ui_theme"] = theme
             request = bridge.validate_request(request)
             if not self._cancel_event.is_set():
-                self._launch_studio_worker(request)
+                if model_source is None:
+                    self._launch_studio_worker(request)
+                elif any(request["layout"]["vehicle"][k] != model_source.get(k) for k in ("car_id", "model_code")):
+                    raise ValueError("The package does not match the selected local model. Select the package again.")
+                else:
+                    self._launch_studio_worker(request, model_source=model_source)
         except Exception as exc:
             if not self._closed:
                 self.studioLaunchCompleted.emit(False, str(exc))
 
     @Slot("QVariantMap", "QVariantMap", str)
     @Slot("QVariantMap", "QVariantMap", str, "QVariantMap")
-    def launchGarageInLiveryStudio(self, identity, snapshot, name, theme=None):
+    @Slot("QVariantMap", "QVariantMap", str, "QVariantMap", "QVariantMap")
+    def launchGarageInLiveryStudio(self, identity, snapshot, name, theme=None, model_source=None):
         if self._closed or self._studio_launching:
             return
         self._studio_package_path = ""
@@ -293,12 +302,13 @@ class EditorService(QObject):
             log_body_launch(self.log, "studio", "queued", snapshot)
             self.changed.emit()
             self._start_thread(target=self._launch_garage_studio_worker,
-                               args=(identity, snapshot, name, context), name="kfps-studio-garage-launch")
+                               args=(identity, snapshot, name, context) + ((dict(model_source),) if model_source else ()),
+                               name="kfps-studio-garage-launch")
         except Exception as exc:
             log_body_launch(self.log, "studio", "rejected", self._studio_garage_snapshot)
             self._finish_studio_launch(False, str(exc))
 
-    def _launch_garage_studio_worker(self, identity, snapshot, name, theme):
+    def _launch_garage_studio_worker(self, identity, snapshot, name, theme, model_source=None):
         try:
             from .garage_index import validate_vehicle_identity, validate_body_snapshot, resolve_body_vehicle
             from .experimental.full_livery.paths import FullLiveryPaths
@@ -307,11 +317,12 @@ class EditorService(QObject):
                 return
             identity = validate_vehicle_identity(identity)
             snapshot = validate_body_snapshot(snapshot)
-            paths = FullLiveryPaths.for_app(self.paths)
-            configured = paths.load_settings().get("fh6_game_folder")
-            game = discover_fh6_game_folder(configured or None)
-            resolve_body_vehicle(game, paths.vehicle_index, identity["car_id"],
-                                 model_code=identity["model_code"], cancel_event=self._cancel_event)
+            if not model_source:
+                paths = FullLiveryPaths.for_app(self.paths)
+                configured = paths.load_settings().get("fh6_game_folder")
+                game = discover_fh6_game_folder(configured or None)
+                resolve_body_vehicle(game, paths.vehicle_index, identity["car_id"],
+                                     model_code=identity["model_code"], cancel_event=self._cancel_event)
             path = _studio_module_path(self.paths.app_root, "host_bridge.py")
             spec = importlib.util.spec_from_file_location("_kfps_studio_garage_adapter", path)
             bridge = importlib.util.module_from_spec(spec)
@@ -322,7 +333,7 @@ class EditorService(QObject):
                 request["ui_theme"] = theme
             request = bridge.validate_request(request)
             if not self._cancel_event.is_set():
-                self._launch_studio_worker(request)
+                self._launch_studio_worker(request, **({"model_source": model_source} if model_source else {}))
         except Exception as exc:
             if not self._closed:
                 self.studioLaunchCompleted.emit(False, str(exc))
@@ -341,7 +352,7 @@ class EditorService(QObject):
             raise ValueError("Theme context exceeds 32 KiB.")
         return json.loads(encoded) if encoded else None
 
-    def _queue_studio_project(self, request, theme):
+    def _queue_studio_project(self, request, theme, model_source=None):
         context = self._studio_theme_snapshot(theme)
         if context:
             request['ui_theme'] = context
@@ -349,12 +360,13 @@ class EditorService(QObject):
         self._studio_launching = True
         self._studio_status = "Preparing the exact car for Livery Studio..."
         self.changed.emit()
-        self._start_thread(target=self._launch_project_studio_worker, args=(request,),
+        self._start_thread(target=self._launch_project_studio_worker, args=(request,) + ((dict(model_source),) if model_source else ()),
                            name="kfps-studio-project-launch")
 
     @Slot("QVariantMap")
     @Slot("QVariantMap", "QVariantMap")
-    def launchStockInLiveryStudio(self, identity, theme=None):
+    @Slot("QVariantMap", "QVariantMap", "QVariantMap")
+    def launchStockInLiveryStudio(self, identity, theme=None, model_source=None):
         if self._closed or self._studio_launching:
             return
         self._studio_garage_workflow = True
@@ -363,7 +375,7 @@ class EditorService(QObject):
         try:
             from .garage_index import validate_vehicle_identity
             request = self._garage_studio_bridge().request_for_stock(validate_vehicle_identity(identity))
-            self._queue_studio_project(request, theme)
+            self._queue_studio_project(request, theme, model_source)
         except Exception as exc:
             self._finish_studio_launch(False, str(exc))
 
@@ -413,13 +425,14 @@ class EditorService(QObject):
         resolve_body_vehicle(game, paths.vehicle_index, identity["car_id"],
                              model_code=identity["model_code"], cancel_event=self._cancel_event)
 
-    def _launch_project_studio_worker(self, request):
+    def _launch_project_studio_worker(self, request, model_source=None):
         try:
             if self._cancel_event.is_set():
                 return
-            self._resolve_studio_vehicle(request['project']['vehicle'])
+            if not model_source:
+                self._resolve_studio_vehicle(request['project']['vehicle'])
             if not self._cancel_event.is_set():
-                self._launch_studio_worker(request)
+                self._launch_studio_worker(request, **({"model_source": model_source} if model_source else {}))
         except Exception as exc:
             if not self._closed:
                 self.studioLaunchCompleted.emit(False, str(exc))
@@ -427,7 +440,8 @@ class EditorService(QObject):
     @Slot("QVariantMap", "QVariantMap", str, str)
     @Slot("QVariantMap", "QVariantMap", str, str, "QVariantMap")
     @Slot("QVariantMap", "QVariantMap", str, str, "QVariantMap", str)
-    def launchGarageArtworkInLiveryStudio(self, identity, snapshot, path, kind="package", theme=None, expected=""):
+    @Slot("QVariantMap", "QVariantMap", str, str, "QVariantMap", str, "QVariantMap")
+    def launchGarageArtworkInLiveryStudio(self, identity, snapshot, path, kind="package", theme=None, expected="", model_source=None):
         if self._closed or self._studio_launching:
             return
         self._studio_garage_workflow = True
@@ -453,15 +467,17 @@ class EditorService(QObject):
             self._studio_status = 'Validating artwork for the selected Garage body...'
             self.changed.emit()
             self._start_thread(target=self._launch_garage_artwork_studio_worker,
-                args=(identity, snapshot, str(candidate), kind, context, expected), name='kfps-studio-garage-artwork')
+                args=(identity, snapshot, str(candidate), kind, context, expected) + ((dict(model_source),) if model_source else ()),
+                name='kfps-studio-garage-artwork')
         except Exception as exc:
             self._finish_studio_launch(False, str(exc))
 
-    def _launch_garage_artwork_studio_worker(self, identity, snapshot, path, kind, theme, expected=""):
+    def _launch_garage_artwork_studio_worker(self, identity, snapshot, path, kind, theme, expected="", model_source=None):
         try:
             if self._cancel_event.is_set():
                 return
-            self._resolve_studio_vehicle(identity)
+            if not model_source:
+                self._resolve_studio_vehicle(identity)
             if kind == 'package':
                 path = _validated_livery_package(self.paths, path)
             bridge = self._garage_studio_bridge()
@@ -470,15 +486,16 @@ class EditorService(QObject):
                 request['ui_theme'] = theme
             request = bridge.validate_request(request)
             if not self._cancel_event.is_set():
-                self._launch_studio_worker(request)
+                self._launch_studio_worker(request, **({"model_source": model_source} if model_source else {}))
         except Exception as exc:
             if not self._closed:
                 self.studioLaunchCompleted.emit(False, str(exc))
 
-    def _launch_studio_worker(self, request):
+    def _launch_studio_worker(self, request, *, model_source=None):
         try:
+            options = {"model_source": model_source} if model_source else {}
             if self.workspace_studio is not None:
-                result = self.workspace_studio(request, self._cancel_event)
+                result = self.workspace_studio(request, self._cancel_event, **options)
                 if not self._closed:
                     self.studioLaunchCompleted.emit(True, result["message"])
                 return
@@ -486,7 +503,7 @@ class EditorService(QObject):
             spec = importlib.util.spec_from_file_location("_kfps_studio_host", path)
             bridge = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(bridge)
-            result = bridge.launch_from_host(self.paths.app_root, request, open_window=True, cancelled=self._cancel_event)
+            result = bridge.launch_from_host(self.paths.app_root, request, open_window=True, cancelled=self._cancel_event, **options)
             if not self._closed:
                 self.studioLaunchCompleted.emit(True, result["message"])
         except Exception as exc:

@@ -74,14 +74,48 @@ def exporter_for_handoff(identifier, vehicle, sections):
     ref = request.get("package_ref")
     if not ref or request["layout"]["vehicle"] != {k:vehicle.get(k) for k in ("car_id","model_code")}:
         raise HandoffError(409, "This transfer has no template for the current car. Open its Garage package again.")
+    return library_template(ref, vehicle, sections)
+
+
+def _library_files():
+    if any(p.is_symlink() or p.is_junction() for p in (PACKAGE_LIBRARY, *PACKAGE_LIBRARY.parents)):
+        raise HandoffError(409, "Garage's package folder is redirected. Choose a local package library.")
+    if not PACKAGE_LIBRARY.exists():
+        return []
+    files = []
+    with os.scandir(PACKAGE_LIBRARY) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 8192:
+                raise HandoffError(409, "The package library is too large to list. Open the package from Garage.")
+            if entry.name.lower().endswith(".kfpslivery") and entry.is_file(follow_symlinks=False):
+                files.append(Path(entry.path))
+    return files
+
+
+def library_choices():
+    package = _package_handoff()
+    return [{"id": package.package_name_id(p), "name": p.stem}
+            for p in sorted(_library_files(), key=lambda p: p.name.casefold())]
+
+
+def library_template(ref, vehicle, sections, *, choosing=False):
+    if not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{64}" if choosing else r"[a-f0-9]{128}", ref):
+        raise HandoffError(400, "Invalid package selection.")
     package = _package_handoff()
     try:
-        matches = [p for p in PACKAGE_LIBRARY.glob("*.kfpslivery") if package.package_name_id(p) == ref[:64]]
+        matches = [p for p in _library_files() if package.package_name_id(p) == ref[:64]]
         if len(matches) != 1:
-            raise ValueError("Package unavailable.")
-        return package.request_for_package(matches[0], _handoff_root(), expected=ref[64:], export_vehicle=vehicle, sections=sections)
-    except (OSError, ValueError):
-        raise HandoffError(409, "The Garage package changed or is no longer available. Open it from Garage again.") from None
+            raise HandoffError(409, "The Garage package is no longer available. Choose package again.")
+        return package.request_for_package(matches[0], _handoff_root(), expected=ref[64:], export_vehicle=vehicle,
+                                           sections=sections, bind_template=choosing)
+    except HandoffError:
+        raise
+    except package.PackageReaderBusy as exc:
+        raise HandoffError(503, str(exc)) from None
+    except ValueError as exc:
+        raise HandoffError(409, str(exc)) from None
+    except OSError:
+        raise HandoffError(409, "The Garage package could not be read. Choose package again.") from None
 
 
 def _project_handoff():
@@ -302,13 +336,16 @@ def _native_admission(kfps_root, result, native_owner):
             else window.native_admission(result["url"], native_owner))
 
 
-def launch_from_host(kfps_root, request=None, *, open_window=False, cancelled=None, native_owner=None, backend_ready=None):
+def launch_from_host(kfps_root, request=None, *, open_window=False, cancelled=None, native_owner=None,
+                     backend_ready=None, model_source=None):
     request = validate_request({} if request is None else request)
     # A missing selected host must not leave an expensive prepared backend behind.
     if open_window and launcher.os.environ.get("KFPS_LIVERY_NO_OPEN") != "1":
         launcher.window_preflight(kfps_root)
     kind = 'project' if 'project' in request else 'layout'
     initial = {"initial_vehicle": request[kind]["vehicle"]} if kind in request else {}
+    if model_source is not None:
+        initial["model_source"] = model_source
     result = launcher.ensure_ready(expected_kfps_root=kfps_root, cancelled=cancelled, **initial)
     if backend_ready is not None:
         backend_ready(result)

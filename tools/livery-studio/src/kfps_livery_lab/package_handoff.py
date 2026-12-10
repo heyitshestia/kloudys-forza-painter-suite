@@ -19,6 +19,10 @@ MAX_HEADER_BYTES = 65536
 _READERS = threading.BoundedSemaphore(2)
 
 
+class PackageReaderBusy(ValueError):
+    """Temporary contention; do not invalidate an already verified reference."""
+
+
 def _text(value, maximum):
     return (isinstance(value, str) and 0 < len(value.strip()) <= maximum
             and not any(ord(char) < 32 for char in value))
@@ -201,7 +205,7 @@ def request_for_package(path, snapshot_root, expected="", *, bind_template=False
     _validate_expected(expected)
     path = Path(path).absolute()
     if not _READERS.acquire(blocking=False):
-        raise ValueError("Another package is being opened. Retry when it finishes.")
+        raise PackageReaderBusy("Another package is being opened. Retry when it finishes.")
     try:
         _check_source(path)
         with tempfile.TemporaryDirectory(prefix="package-", dir=snapshot_root) as temporary:
@@ -243,9 +247,15 @@ def request_for_package(path, snapshot_root, expected="", *, bind_template=False
             manifest = validate_full_livery_package(snapshot)
             vehicle = {key: manifest["vehicle"][key] for key in ("car_id", "model_code")}
             if export_vehicle is not None:
-                if not expected or vehicle != {k:export_vehicle.get(k) for k in vehicle}:
+                if (not expected and not bind_template) or vehicle != {k:export_vehicle.get(k) for k in vehicle}:
                     raise ValueError("The selected package belongs to a different car.")
-                return ExportService(snapshot, vehicle, sections)
+                sharing = manifest.get("sharing") or {}
+                if sharing.get("exportable") is not True or sharing.get("preview_only") is True:
+                    raise ValueError("Choose an owned, shareable FH6 package, not a saved preview.")
+                exporter = ExportService(snapshot, vehicle, sections)
+                if bind_template:
+                    return {"ref": package_name_id(path) + digest.hexdigest()}
+                return exporter
             layout = _layout_from_save(body, header, vehicle)
             name = manifest.get("livery", {}).get("title")
             name = name.strip()[:120] if _text(name, 1000) else "Package artwork"

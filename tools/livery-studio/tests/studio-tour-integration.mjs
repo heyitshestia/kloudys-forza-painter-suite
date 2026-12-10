@@ -6,19 +6,20 @@ import path from 'node:path';
 import {createRequire} from 'node:module';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {studioTourSteps} from '../src/web/studio-tour.mjs';
+import {verifyArtworkExportInteraction} from './fitted-export-interaction.mjs';
 
 // Run the actual HTTP server, editor and tour. The scene and data APIs are
 // synthetic: no car models, user files, native windows or GPU rendering are used.
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..');
 const web=path.join(root,'tools/livery-studio/src/web');
-const output=path.join(root,'runtime/studio-completion-20261111/tour/integration');
+const output=process.env.KFPS_STUDIO_TEST_OUTPUT||path.join(root,'runtime/studio-completion-20261111/tour/integration');
 fs.mkdirSync(output,{recursive:true});
-const require=createRequire(path.join(process.env.USERPROFILE,'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/package.json'));
+const require=createRequire(process.env.KFPS_PLAYWRIGHT_PACKAGE||path.join(process.env.USERPROFILE,'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/package.json'));
 const {chromium}=require('playwright');
 const vehicle={car_id:1,model_code:'SYNTHETIC_TOUR'};
 const config={vehicle,paint_size:[64,32],sections:[{section:'Left',atlasToLocal:[1,0,0,0,1,0],source_region:[0,0,1,1],paint_region:[0,0,1,1]}],
   project_storage:{enabled:true},vinyl_library:{enabled:true},recovery:{enabled:true,debounce_ms:60000},section_vinyl_export:true,host_project_handoff:true,
-  experimental_export:{enabled:true},livery_package_export:true};
+  experimental_export:{enabled:true},livery_package_export:true,library_template_picker:true};
 const project={format:'kfps-livery-layout-v1',vehicle,
   vinyls:[{id:'source',name:'Synthetic source',shapes:[{type:1048677,data:[0,0,1,1,0,0,0],color:[250,20,130,255],mask:false}]}],
   placements:['one','two','three'].map((id,index)=>({id,vinylId:'source',section:'Left',x:index*100,y:0,scaleX:1,scaleY:1,rotation:0,opacity:1,visible:true})),
@@ -30,6 +31,7 @@ const scene=`
   export const sceneDiagnosticMetrics=()=>({});
   export const updatePaintCanvas=()=>{paintUpdates++;};
   export const currentVehicleParts=()=>structuredClone(parts);
+  export const selectedVehicleParts=currentVehicleParts;
   export const validatePartConfiguration=value=>value||{};
   export const setVehicleParts=value=>(parts=structuredClone(value||{}));
   export const garageVehicleParts=()=>({});
@@ -42,6 +44,7 @@ const scene=`
 `;
 const probe=`
   window.__tourIntegration={
+    template:()=>packageTemplateId,
     open:()=>studioTour.open(),close:()=>studioTour.close(),
     state:()=>({project:structuredClone(project),selection:[...selectedIds],section:$('section').value,source:pickedSource,
       saved,dirty:changed(),undo:history.canUndo,redo:history.canRedo,quality:activeQuality,mode:surfaceMode}),
@@ -112,21 +115,28 @@ try{
     staticResults.push({name,status:response.status,contentType,sha256:digest(body),unscopedStatus:unscoped.status});
   }
   fs.writeFileSync(path.join(output,'http-static.json'),JSON.stringify(staticResults,null,2));
-  browser=await chromium.launch({headless:true,executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  browser=await chromium.launch({headless:true,executablePath:process.env.KFPS_TEST_BROWSER||'C:/Program Files/Google/Chrome/Application/chrome.exe',
     args:['--disable-gpu','--disable-software-rasterizer'],env:{...process.env,TEMP:output,TMP:output}});
   for(const language of ['en','ko','ja']){
     page=await browser.newPage({viewport:{width:1280,height:800},reducedMotion:'reduce'});
-    const errors=[],unexpected=[],requests=[],exports=[];let stored=null;
+    const errors=[],unexpected=[],requests=[],exports=[],references=[];let stored=null;
+    const choice='b'.repeat(64),ref=choice+'f'.repeat(64);
     page.on('pageerror',error=>errors.push(String(error)));
     await page.route('**/*',async route=>{
       const request=route.request(),url=new URL(request.url()),name='/'+url.pathname.slice(basePath.length);
       if(url.origin!==origin)return route.abort();
       if(name==='/api/language')return route.fulfill({json:{language}});
       if(name==='/api/editor-config')return route.fulfill({json:config});
+      if(name==='/api/library-template'){
+        if(request.method()==='GET')return route.fulfill({json:{packages:[{name:'Exact car fixture',id:choice}]}});
+        assert.deepEqual(request.postDataJSON(),{id:choice});
+        return route.fulfill({json:{ref}});
+      }
       if(name==='/api/preview-quality')return route.fulfill({json:{version:1,quality:'fast'}});
       if(name==='/api/export-package'){
         exports.push(request.postDataJSON());
-        return route.fulfill({status:422,json:{error:'The package does not match the current car.'}});
+        references.push(request.headers()['x-kfps-library-template']);
+        return route.fulfill({status:409,json:{error:'The Garage package changed. Choose package again.',code:'template-invalid'}});
       }
       if(name==='/api/render-vinyl'){
         const png=await page.evaluate(()=>{
@@ -158,6 +168,13 @@ try{
     await page.goto(base);
     await page.waitForFunction(()=>window.__liveryLab?.ready||window.__liveryLabBootError,null,{timeout:15000});
     assert.equal(await page.evaluate(()=>window.__liveryLabBootError),undefined);
+    if(language==='en'){
+      const evidence=await verifyArtworkExportInteraction(page,project);
+      fs.writeFileSync(path.join(output,'fitted-export-interaction.json'),JSON.stringify(evidence,null,2));
+      assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
+      if(process.argv.includes('--export-interaction-only')){results.push(evidence);await page.close();page=null;break;}
+      await page.goto(base);await page.waitForFunction(()=>window.__liveryLab?.ready);
+    }
     const exportContract='Existing template paint and material records are kept; edited artwork is replaced. Studio body-part selections are not written to the export. Game acceptance remains unverified.';
     assert.equal(await page.locator('#confirmExperiment p').last().textContent(),
       await page.evaluate(async key=>(await import('./i18n.mjs')).t(key),exportContract));
@@ -226,12 +243,22 @@ try{
       await broken.close();
     }
     await page.click('#inspector-tab-project');
+    const beforeTemplate=await page.evaluate(()=>__tourIntegration.state());
+    await page.click('#chooseExportTemplate');
+    await page.click('#templateDialog [value=cancel]');
+    assert.ok(!await page.evaluate(()=>__tourIntegration.template()));
+    await page.click('#chooseExportTemplate');
+    assert.equal(await page.locator('#templateChoices').inputValue(),choice);
+    await page.click('#bindTemplate');
+    await page.waitForFunction(()=>__tourIntegration.template()?.length===128);
+    assert.deepEqual(await page.evaluate(()=>__tourIntegration.state()),beforeTemplate);
     await page.click('#exportPackage');await page.fill('#packageTitle','');await page.click('#packageDialog [value=cancel]');
     assert.equal(exports.length,0,'Cancelling an empty title must not send a request');
     await page.click('#exportPackage');await page.fill('#packageTitle','Test package');
     await page.click('#packageDialog [value=export]');
     await page.waitForFunction(()=>document.querySelector('#experimentStatus').classList.contains('error')&&!document.querySelector('#exportPackage').disabled);
     assert.equal(exports.length,1);assert.equal(exports[0].title,'Test package');
+    assert.deepEqual(references,[ref]);assert.ok(!await page.evaluate(()=>__tourIntegration.template()),'stale template active');
     assert.deepEqual(exports[0].project,await page.evaluate(()=>__liveryLab.getProject()));
     await page.click('#inspector-tab-placement');
     await page.locator('#placementList [data-placement=two]').click({modifiers:['Alt']});

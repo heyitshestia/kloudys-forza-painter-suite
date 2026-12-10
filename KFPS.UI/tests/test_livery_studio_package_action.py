@@ -142,7 +142,9 @@ class LiveryStudioPackageActionTests(unittest.TestCase):
         self.assertLess(details.index('objectName: "openSelectedLiveryPreviewButton"'), start)
         self.assertLess(start, details.index('text: fullLiveryService.running ? "Working..." : "Export Selected"'))
         page = (UI / "qml/pages/LiveryPage.qml").read_text(encoding="utf-8")
-        self.assertIn("launchPackageInLiveryStudio(fullLiveryService.browsedPackage", page)
+        self.assertIn("fullLiveryService.resolvePackageForStudio()", page)
+        self.assertIn("path === fullLiveryService.browsedPackage", page)
+        self.assertIn("launchPackageInLiveryStudio(path, root.studioThemeContext(), source, digest)", page)
         self.assertIn("editorService.studioPackagePath === fullLiveryService.browsedPackage", page)
         self.assertIn("root.hasStudioPackageStatus", page)
 

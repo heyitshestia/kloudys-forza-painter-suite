@@ -17,9 +17,20 @@ Item {
     readonly property var galleryData: sourceMode ? sourceData : packageData
     readonly property string selectionTitle: viewingPreview ? fullLiveryService.selectedTitle
                                                             : (galleryData.title || "Untitled livery")
-    readonly property string selectionVehicle: viewingPreview ? fullLiveryService.selectedVehicle
-                                                              : (galleryData.modelCode || "Unresolved car")
-                                                                + " | Car " + (galleryData.carId || "?")
+    readonly property var identity: (viewingPreview ? fullLiveryService.previewCarIdentity : galleryData) || ({})
+    property string catalogueName: ""
+    function refreshCarName() {
+        catalogueName = typeof garageService === "undefined" || !identity ? ""
+                      : garageService.exactCarTitle(identity.carId || 0, identity.modelCode || "")
+    }
+    onIdentityChanged: refreshCarName()
+    Connections {
+        target: typeof garageService === "undefined" ? null : garageService
+        function onChanged() { root.refreshCarName() }
+    }
+    readonly property string selectionVehicle: "FH6 | " + (catalogueName || identity.modelCode || "Unresolved car")
+                                               + " | Car " + (identity.carId || "?")
+    readonly property var capability: (sourceMode ? fullLiveryService.savedAction : fullLiveryService.packageAction) || ({})
     readonly property string selectionCounts: viewingPreview ? fullLiveryService.selectedCounts
                                                              : (galleryData.placementCount || 0) + " placements"
     readonly property var evidence: fullLiveryService.previewEvidence || ({})
@@ -210,9 +221,7 @@ Item {
             dense: true
             text: fullLiveryService.running ? "Working..." : "Export Selected"
             iconName: "transfer"
-            enabled: !fullLiveryService.running && fullLiveryService.featureEnabled
-                     && fullLiveryService.selectedSource.length > 0
-                     && fullLiveryService.selectedSourceExportable
+            enabled: !fullLiveryService.running && root.capability.action === "export"
             toolTipText: fullLiveryService.selectedSourceExportable
                          ? "Create a verified shareable package. Game meshes stay local."
                          : "This source cannot be exported. See the source details."
@@ -279,6 +288,16 @@ Item {
                 width: Math.max(0, detailsScroll.width - detailsBar.implicitWidth - Theme.px(5))
                 spacing: Theme.px(7)
 
+                Text {
+                    objectName: "liveryOperationSummary"
+                    Layout.fillWidth: true
+                    text: root.capability.message || ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: Theme.text
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.px(12)
+                }
                 ColumnLayout {
                     visible: root.sourceMode && root.hasSelection
                     Layout.fillWidth: true
@@ -471,17 +490,32 @@ Item {
             }
         }
 
+        GhostButton {
+            objectName: "correctLiverySelectionButton"
+            Layout.fillWidth: true
+            visible: root.viewingPreview && !root.sourceMode &&
+                     ["choose-package", "choose-folder", "preview"].includes(root.capability.action)
+            dense: true
+            text: root.capability.action === "choose-package" ? "Choose package"
+                  : root.capability.action === "choose-folder" ? "Choose FH6 folder" : "Verify package"
+            iconName: "folder"
+            enabled: visible && !fullLiveryService.running
+            toolTipText: root.capability.message || ""
+            onClicked: {
+                if (root.capability.action === "choose-package") fullLiveryService.choosePackage()
+                else if (root.capability.action === "choose-folder") fullLiveryService.chooseGameFolder()
+                else if (root.capability.action === "preview") fullLiveryService.selectPackage(fullLiveryService.selectedPackage)
+            }
+        }
         PrimaryButton {
             objectName: "installExactCarFullLiveryButton"
             Layout.fillWidth: true
-            visible: root.viewingPreview
+            visible: root.viewingPreview && !root.sourceMode
             dense: true
             text: fullLiveryService.running ? "Working..." : "Install in FH6 Save"
             iconName: "transfer"
-            enabled: !fullLiveryService.running && fullLiveryService.selectedPackageInstallable
-            toolTipText: fullLiveryService.selectedPackageInstallable
-                         ? "Install this package as a new local livery for its exact FH6 car."
-                         : "Open a verified shareable package for its exact FH6 car first."
+            enabled: visible && !fullLiveryService.running && root.capability.action === "install"
+            toolTipText: root.capability.message || ""
             onClicked: root.installRequested()
         }
     }

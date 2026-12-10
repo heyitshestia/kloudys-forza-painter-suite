@@ -56,6 +56,11 @@ export function updatePaintCanvas(source,quality='balanced',canvasBytes=0) {
 
 export function isSceneReady() { return modelReady && !viewerDisposed; }
 export function currentVehicleParts() { return partOverrides(); }
+export function selectedVehicleParts() {
+  const fitted=Object.keys(partOverrides()).length||[...selectedPartOptions].some(([family,id])=>
+    !partCatalog.groups.get(family)?.find(row=>row.id===id)?.stock);
+  return fitted?Object.fromEntries(selectedPartOptions):{};
+}
 export function garageVehicleParts(value) { return resolveGarageBuild(value, partCatalog); }
 export function sceneState() { return { ...viewerDiagnostics(), ready: isSceneReady() }; }
 

@@ -100,8 +100,11 @@ class ExportService:
         if self.layout_error:raise ValidationError(self.layout_error)
         return copy.deepcopy(self.layout)
 
-    def _candidate(self, project, title):
-        sections=compile_layout(project,self.vehicle["car_id"],self.sections)
+    def _candidate(self, project, title, fitted_geometry):
+        if not isinstance(project, dict) or not isinstance(project.get("vehicle"), dict) or (
+                project["vehicle"].get("model_code") != self.vehicle["model_code"]):
+            raise ValidationError("The layout does not match the template car model.")
+        sections=compile_layout(project,self.vehicle["car_id"],self.sections,fitted_geometry=fitted_geometry)
         raw,report=encode_experiment(self.template,sections)
         from tools.livery.fh6_save_installer import build_destination_header,parse_fh6_header
         header=build_destination_header(title=title,creator_tag=self.header.creator_tag,
@@ -112,14 +115,14 @@ class ExportService:
             raise ValidationError("Experimental header failed independent verification.")
         return sections, raw, header, report
 
-    def export_package(self, project, title, *, game_folder=None, vehicle_index_cache=None):
+    def export_package(self, project, title, *, game_folder=None, vehicle_index_cache=None, fitted_geometry=None):
         from tools.livery.package import FullLiveryPackageError, create_full_livery_package
         if not isinstance(title, str) or any(not c.isprintable() for c in title):
             raise ValidationError("Enter a livery name of up to 64 characters.")
         title = " ".join(title.split())
         if not title or len(title.encode("utf-16le")) > 128:
             raise ValidationError("Enter a livery name of up to 64 characters.")
-        _, raw, header, _ = self._candidate(project, title)
+        _, raw, header, _ = self._candidate(project, title, fitted_geometry)
         # Only the native candidate pair is input to the regular Garage packager.
         with tempfile.TemporaryDirectory(prefix="kfps-studio-export-") as folder:
             root = Path(folder)
@@ -139,8 +142,8 @@ class ExportService:
                 raise ValidationError("The package does not match the current car.")
             return output.read_bytes()
 
-    def export(self,project):
-        sections, raw, header, report = self._candidate(project, "KFPS Experimental Layout")
+    def export(self,project,*,fitted_geometry=None):
+        sections, raw, header, report = self._candidate(project, "KFPS Experimental Layout", fitted_geometry)
         report.update({"template_sha256":self.template_hash,"source_sha256":hashlib.sha256(raw).hexdigest(),
                        "header_sha256":hashlib.sha256(header).hexdigest(),"installed":False,
                        "limits":{"masks":True,"cross_placement_masks":True,

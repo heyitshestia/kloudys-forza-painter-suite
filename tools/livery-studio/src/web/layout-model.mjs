@@ -6,6 +6,7 @@ export const MAX_PLACEMENTS = 200;
 export const MAX_NATIVE_VINYL_SHAPES = 3000;
 export const MAX_PROJECT_BYTES = 32 * 1024 * 1024;
 export const SECTION_SIZE = [2048, 1024];
+const placementFields=new Set(['id','name','vinylId','section','visible','opacity','x','y','scaleX','scaleY','rotation','skew']);
 const finite = (value, min, max, label) => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) throw Error(`Invalid ${label}.`);
   return value;
@@ -88,6 +89,8 @@ export function validateProject(value, vehicle, sections) {
   const placements = value.placements.map(p => {
     if (!p || !ids.has(p.vinylId) || !sections.includes(p.section)) throw Error('Unknown vinyl or section.');
     const id = text(p.id, 100, 'placement ID');
+    const unknown=Object.keys(p).find(key=>!placementFields.has(key));
+    if(unknown)throw Error(`Placement ${id} on ${p.section} uses an unsupported field: ${unknown}.`);
     if (placementIds.has(id)) throw Error('Duplicate placement ID.');
     placementIds.add(id);
     if (typeof p.visible !== 'boolean') throw Error('Invalid placement visibility.');
@@ -110,6 +113,17 @@ export function validateProject(value, vehicle, sections) {
   return { ...emptyProject(vehicle), vinyls, placements,...(authoring?{authoring}:{}),
     ...(vehicleParts&&Object.keys(vehicleParts).length?{vehicle_parts:Object.fromEntries(Object.entries(vehicleParts))}:{}) };
 }
+export function artworkExportSnapshot(project, vehicle, sections, overrides, selected, template) {
+  const value=validateProject(project,vehicle,sections), stored=value.vehicle_parts||{};
+  if(Object.keys(stored).length!==Object.keys(overrides).length||
+    Object.entries(stored).some(([part,id])=>!Object.hasOwn(overrides,part)||overrides[part]!==id||selected[part]!==id))
+    throw Error('The fitted preview does not match the layout. Nothing was exported.');
+  if(Object.keys(selected).length)value.vehicle_parts={...selected};
+  const headers={'Content-Type':'application/json'};
+  if(template)headers[template.length===128?'X-KFPS-Library-Template':'X-KFPS-Package-Handoff']=template;
+  return {value,headers};
+}
+
 export function makePlacement(project, vinylId, section, sections, id) {
   if (project.placements.length >= MAX_PLACEMENTS) throw Error(`The ${MAX_PLACEMENTS}-placement limit is reached.`);
   if (!project.vinyls.some(v => v.id === vinylId)) throw Error('Choose an existing vinyl source.');

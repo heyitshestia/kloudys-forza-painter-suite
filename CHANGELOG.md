@@ -1,5 +1,12 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.9
+
+- Garage distinguishes a saved preview, an editable project and a verified installable package. Use **Export Selected** for a saved livery or **Choose package** when Studio needs an eligible same-car template. Installing creates a new design rather than replacing an existing one.
+- Studio can export compatible artwork without resetting the fitted build in the open project. When a fitted surface changes how artwork projects, Studio identifies the affected section or layers instead of silently moving them. Fitted parts are not installed on the car, and this is not a custom paint-material exporter.
+- Garage and Studio check for the exact car model in available sources. Equivalent copies do not need a prompt; different valid models can be selected explicitly. Remembered choices are checked again when the source changes.
+- Added an opt-in [colour-boundary pen and variable-width tracer](tools/generator_research/TRACER.md), with offline export and an exact-budget comparison against Genesis. The default generator is unchanged.
+
 ## 3.2.8
 
 - Export a supported full-car Studio design as a single `.kfpslivery` package using an owned same-car template. Garage checks the package and destination account before installing it as a separate private FH6 design. Close FH6 for installation, then select the new entry under My Designs and choose Load Design.

@@ -17,6 +17,8 @@ NAMES = ("Front", "Back", "Top", "Left", "Right", "Spoiler", "FrontWindshield",
          "BackWindshield", "TopWindow", "LeftWindow", "RightWindow")
 # User-approved FLS fallback, not verified per-car or fitted-part permissions.
 CAPS = {name: 3000 if name in ("Top", "Left", "Right") else 1000 for name in NAMES}
+PLACEMENT_FIELDS = frozenset(("id", "name", "vinylId", "section", "visible", "opacity", "x", "y",
+                              "scaleX", "scaleY", "rotation", "skew"))
 
 
 def section_limit_policy():
@@ -195,8 +197,8 @@ def _encode_counted_section(root, *, spoiler=False):
     return bytes(body)
 
 
-def compile_layout(project,car_id,sections):
-    return _compile_layout(project,car_id,sections)
+def compile_layout(project,car_id,sections,*,fitted_geometry=None):
+    return _compile_layout(project,car_id,sections,fitted_geometry=fitted_geometry)
 
 
 def compile_section_vinyl(project,car_id,sections,section):
@@ -212,14 +214,28 @@ def compile_section_vinyl(project,car_id,sections,section):
     return document
 
 
-def _compile_layout(project,car_id,sections,*,target_section=None):
+def _placement_label(placement, source_name, first, last):
+    for candidate in (placement.get("name"), source_name, placement["id"]):
+        if isinstance(candidate, str):
+            clean = " ".join("".join(c if c.isprintable() else " " for c in candidate[:160]).split())
+            if clean:
+                break
+    label = (clean[:32]+"..." if len(clean)>35 else clean) or "Placement"
+    label = label.replace("<","[").replace(">","]")
+    layers = f"layer {first}" if first == last else f"layers {first}-{last}"
+    return f"{label} [{layers}]"
+
+
+def _compile_layout(project,car_id,sections,*,target_section=None,fitted_geometry=None):
     if not isinstance(project,dict) or project.get("format")!="kfps-livery-layout-v1":
         raise ValidationError("Expected a livery layout project.")
     parts=project.get("vehicle_parts",{})
     if not isinstance(parts,dict):
         raise ValidationError("Invalid vehicle part configuration.")
-    if parts and target_section is None:
-        raise ValidationError("Configured body/parts are saved in the layout, but experimental game export cannot yet encode or verify them. Restore the stock preview to export artwork against the template.")
+    if "garage_build" in project:
+        raise ValidationError("Resolve the Garage build in Studio before exporting its artwork.")
+    if parts and target_section is None and fitted_geometry is None:
+        raise ValidationError("Configured body/parts require the prepared car geometry for full-car export.")
     if not isinstance(project.get("vehicle"),dict) or type(project["vehicle"].get("car_id")) is not int or project["vehicle"]["car_id"]!=car_id:
         raise ValidationError("The layout belongs to a different car.")
     sources=project.get("vinyls");placements=project.get("placements")
@@ -236,6 +252,8 @@ def _compile_layout(project,car_id,sections,*,target_section=None):
         except ValueError as error:
             raise ValidationError(str(error)) from error
     output={name:[] for name in NAMES}
+    emitted = {}
+    source_names = {v["id"]:v.get("name") for v in sources}
     section_placements = {name:sum(isinstance(p,dict) and p.get('section')==name for p in placements) for name in NAMES}
     for p in placements:
         if (not isinstance(p,dict) or not isinstance(p.get("id"),str) or not p["id"] or len(p["id"])>100
@@ -243,6 +261,9 @@ def _compile_layout(project,car_id,sections,*,target_section=None):
                 or p.get("section") not in sections or p.get("section") not in NAMES or type(p.get("visible")) is not bool):
             raise ValidationError("Invalid placement, section or source.")
         ids.add(p["id"])
+        extra = p.keys() - PLACEMENT_FIELDS
+        if extra:
+            raise ValidationError(f"Placement {p['id']} on {p['section']} uses an unsupported field: {min(extra)}.")
         x=_bounded(p.get("x"),-4096,4096,"X");y=_bounded(p.get("y"),-4096,4096,"Y")
         sx=_bounded(p.get("scaleX"),.01,8,"Scale X");sy=_bounded(p.get("scaleY"),.01,8,"Scale Y")
         rotation=_bounded(p.get("rotation"),-3600,3600,"Rotation")
@@ -261,6 +282,7 @@ def _compile_layout(project,car_id,sections,*,target_section=None):
         m00=c*sx;m01=(c*placement_skew-s)*sy
         m10=s*sx;m11=(s*placement_skew+c)*sy
         target=output[p["section"]]
+        first_layer=len(target)+1
         # Longer than any bounded placement ID, so the two namespaces cannot collide.
         source_group_prefix='studio-source-'+hashlib.sha256(p['id'].encode('utf-8')).hexdigest()+'-'
         for shape, path in zip(native, source_paths[p['vinylId']]):
@@ -300,7 +322,11 @@ def _compile_layout(project,car_id,sections,*,target_section=None):
             cap=3000 if target_section is not None else CAPS[p["section"]]
             if len(target)>cap:
                 raise ValidationError(f"{p['section']} exceeds the {cap}-shape export cap.")
+        if parts and target_section is None and len(target)>=first_layer:
+            emitted.setdefault(p["section"], []).append(_placement_label(p, source_names[p["vinylId"]], first_layer, len(target)))
     if not any(output.values()):raise ValidationError("At least one visible shape is required for export.")
+    if parts and target_section is None:
+        fitted_geometry(parts, emitted)
     for shapes in output.values():
         if shapes:validate_shapes({"shapes":shapes},_resolve)
     return output

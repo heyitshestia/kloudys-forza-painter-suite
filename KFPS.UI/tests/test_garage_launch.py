@@ -9,6 +9,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from model_archive_fixture import write_model
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 UI = Path(__file__).resolve().parents[1]
@@ -110,18 +111,20 @@ class GarageBuildContractTests(unittest.TestCase):
 
     def test_exact_asset_lookup_cannot_substitute_a_model_or_ignore_cancellation(self):
         cancel = threading.Event()
-        asset = SimpleNamespace(car_id=123, model_code="QA_CAR")
-        with patch("tools.livery.vehicle_assets.load_or_build_vehicle_asset_index", return_value={123: asset}) as load:
-            self.assertIs(asset, index.resolve_body_vehicle("game", "cache", 123, model_code="QA_CAR", cancel_event=cancel))
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            cars = game / "media/Cars"
+            cars.mkdir(parents=True)
+            write_model(cars, "QA_CAR", 123)
+            self.assertEqual("QA_CAR", index.resolve_body_vehicle(game, None, 123, model_code="QA_CAR", cancel_event=cancel).model_code)
             with self.assertRaisesRegex(index.GarageError, "exactly"):
-                index.resolve_body_vehicle("game", "cache", 123, model_code="qa_car")
+                index.resolve_body_vehicle(game, None, 123, model_code="qa_car")
             with self.assertRaisesRegex(index.GarageError, "exact archive"):
-                index.resolve_body_vehicle("game", "cache", 456)
+                index.resolve_body_vehicle(game, None, 456)
             cancel.set()
-            load.reset_mock()
-            with self.assertRaises(InterruptedError):
-                index.resolve_body_vehicle("game", "cache", 123, cancel_event=cancel)
-            load.assert_not_called()
+            with patch("tools.livery.model_discovery._archives") as scan, self.assertRaises(InterruptedError):
+                index.resolve_body_vehicle(game, None, 123, cancel_event=cancel)
+            scan.assert_not_called()
 
 
 class NativeGarageLaunchTests(unittest.TestCase):

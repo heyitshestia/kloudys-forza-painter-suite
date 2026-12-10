@@ -399,11 +399,32 @@ def _terminate_owned(pid, created, config, workspace, *, include_children=True):
     return not any(item.is_running() for item in [*children, process])
 
 
-def ensure_ready(*, expected_kfps_root=None, cancelled=None, timeout=120, discover=True, initial_vehicle=None):
+def _source_config(config, vehicle, source, cancelled):
+    from tools.livery.model_discovery import archive_digest, resolve_model
+    if (not isinstance(source, dict) or not isinstance(vehicle, dict)
+            or any(source.get(k) != vehicle.get(k) for k in ("car_id", "model_code"))
+            or not isinstance(source.get("game_root"), str) or not Path(source["game_root"]).is_absolute()):
+        raise ValueError("The selected model source does not match the package.")
+    _check_cancel(cancelled)
+    asset = resolve_model(source["game_root"], vehicle["car_id"], model_code=vehicle["model_code"], cancel=cancelled)
+    if archive_digest(asset, cancelled) != source.get("archive_sha256"):
+        raise ValueError("The local model changed. Reopen the package and select its source again.")
+    game = str(Path(asset.archive_path).parents[2])
+    selected = dict(config, gameRoot=game, archive=asset.archive_name)
+    if Path(game) != Path(config["gameRoot"]) or asset.archive_name != config["archive"]:
+        selected.pop("template", None)
+    _check_cancel(cancelled)
+    return validate_config(selected, config["kfpsRoot"])
+
+
+def ensure_ready(*, expected_kfps_root=None, cancelled=None, timeout=120, discover=True, initial_vehicle=None,
+                 model_source=None):
     _check_cancel(cancelled)
     config = load_config(expected_kfps_root)
     with _launch_lock(timeout, cancelled):
         _check_cancel(cancelled)
+        if model_source is not None:
+            config = _source_config(config, initial_vehicle, model_source, cancelled)
         record = _registered(config)
         if record is not None:
             return record

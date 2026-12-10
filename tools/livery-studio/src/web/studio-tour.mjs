@@ -1,11 +1,11 @@
 import {t} from './i18n.mjs';
 
 export const studioTourSteps=Object.freeze([
-  ["car","#chooseCar","Pick your car","Just exploring? Choose any car. To export a full livery, start in Garage > Packages and open your own package for that car in Studio. It supplies the template, not a design you have to keep."],
+  ["car","#chooseCar","Pick your car","Choose a car to edit. For a full livery, use your own saved package for that car as the export template. Its artwork does not have to match your project."],
   ["import","#importVinyl","Place your first vinyl","Pick a section, like Left or Top, then choose Add vinyl. Want the same artwork twice? Select its source and choose Place vinyl again."],
   ["transform","#surfaceModes","Line it up","Orbit to see the other side. To change the vinyl instead of the camera, select it and use Move, Scale or Rotate. Apply keeps the edit; Cancel puts it back."],
   ["inspection","#inspectionToolsHost","Check an edge or seam","In View, use Paintability and Frame section to see where the artwork lands. The preview helps you line things up; check tricky edges on the car in FH6."],
-  ["parts","#componentPanel","Try parts without changing the car","Preview a wing or kit here. Save your project to keep the fit, then restore the stock preview to export artwork. Fit the parts in FH6; Studio keeps the template paint."],
+  ["parts","#componentPanel","Try parts without changing the car","Keep the kit or wing fitted while exporting. Only sections verified unchanged from stock can carry artwork. Fit the parts in FH6; the package does not install upgrades."],
   ["save","#saveProject","Keep an editable copy","Use Save project before exporting. Open project brings back your sources, placements and parts so you can keep editing. Saving a project does not put it in the game."],
   ["export","#liveryExportActions","Choose what to take with you","For the whole car, choose Export livery package and give it a name. For just one side, use Export section instead. No need to unpack or rebuild a ZIP."],
   ["install","#viewport","Take it into FH6","Close FH6. In Garage > Packages, choose Add Package, open your .kfpslivery and select Install in FH6 Save. Then start FH6 and load the new entry from My Designs."],

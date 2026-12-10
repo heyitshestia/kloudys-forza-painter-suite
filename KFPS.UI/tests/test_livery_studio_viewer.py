@@ -33,7 +33,7 @@ class StudioBridgeTests(unittest.TestCase):
 
     def call(self, available_gib=8):
         with patch('tools.livery.package.validate_livery_inspection_artifact', return_value=self.manifest), \
-             patch('tools.livery.vehicle_assets.load_or_build_vehicle_asset_index', return_value={42: self.asset}), \
+             patch.object(operations, '_package_model', return_value=(self.asset, {'state': 'ready', 'game_root': self.payload['game_folder']})), \
              patch.object(operations, 'studio_module', return_value=self.adapter), \
              patch.object(operations.psutil, 'virtual_memory', return_value=SimpleNamespace(available=available_gib * 1024**3)):
             return operations.prepare_mesh(self.paths, self.payload, threading.Event())

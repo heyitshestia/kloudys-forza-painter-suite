@@ -20,6 +20,7 @@ import time
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .host_bridge import HANDOFF_ID, HandoffError, exporter_for_handoff, read_handoff, read_layout_handoff, read_project_handoff
+from .host_bridge import library_choices, library_template
 from .car_workspace import CarError, CarWorkspace, ID as CAR_JOB_ID, prepared_assets
 from .model import MAX_BODY_BYTES, NativeVinylRenderer, ValidationError, decode_json
 from .prepare import LAB_ROOT, atomic_json, prepare_car, within, workspace_lock, load_baseline
@@ -869,8 +870,15 @@ class LiveryLabServer:
                 finally:
                     self.render_lock.release()
                 return self.reply(request, status, result)
+            if relative == "api/library-template":
+                if request.path != f"/{token}/api/library-template":
+                    return self.reply(request, 404, {"error": "Unknown package selection."})
+                if request.command == "GET":
+                    return self.reply(request, 200, {"packages": library_choices()})
+                if origins != [self.origin]:
+                    return self.reply(request, 403, {"error": "Invalid Origin."})
             if request.command == "POST":
-                if relative not in ("api/render-vinyl", "api/import-vinyl", "api/export-experiment", "api/export-section", "api/export-package"):
+                if relative not in ("api/render-vinyl", "api/import-vinyl", "api/export-experiment", "api/export-section", "api/export-package", "api/library-template"):
                     return self.reply(request, 404, {"error": "Unknown API."})
                 if request.headers.get("Transfer-Encoding") or request.headers.get("Content-Encoding"):
                     return self.reply(request, 400, {"error": "Encoded request bodies are not supported."})
@@ -879,6 +887,8 @@ class LiveryLabServer:
                     return self.reply(request, 411, {"error": "One Content-Length is required."})
                 length = int(lengths[0])
                 maximum = MAX_PROJECT_BYTES if relative in ("api/export-experiment", "api/export-section", "api/export-package") else MAX_BODY_BYTES
+                if relative == "api/library-template":
+                    maximum = 128
                 if length > maximum:
                     return self.reply(request, 413, {"error": "Request exceeds the API size limit."})
                 if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -891,6 +901,13 @@ class LiveryLabServer:
                     if len(body) != length:
                         return self.reply(request, 400, {"error": "Truncated request body."})
                     value = decode_json(body)
+                    if relative == "api/library-template":
+                        if not isinstance(value, dict) or set(value) != {"id"}:
+                            raise ValidationError("Choose one Garage package.")
+                        config = prepared["editor_config"]
+                        result = library_template(value["id"], config["vehicle"],
+                                                  [s["section"] for s in config["sections"]], choosing=True)
+                        return self.reply(request, 200, result)
                     if relative == "api/import-vinyl":
                         from .vinyl_import import import_shapes
                         result = import_shapes(value, self.renderer._resource)
@@ -905,6 +922,16 @@ class LiveryLabServer:
                         return self.reply(request, 200, result)
                     if relative in ("api/export-experiment", "api/export-package"):
                         refs = request.headers.get_all("X-KFPS-Package-Handoff", [])
+                        choices = request.headers.get_all("X-KFPS-Library-Template", [])
+                        if choices:
+                            if refs or len(choices) != 1:
+                                raise ValidationError("Choose one package template.")
+                            config = prepared["editor_config"]
+                            try:
+                                exporter = library_template(choices[0], config["vehicle"], [s["section"] for s in config["sections"]])
+                            except HandoffError as exc:
+                                return self.reply(request, exc.status, {"error":str(exc), "code":
+                                    "template-busy" if exc.status == 503 else "template-invalid"})
                         if refs:
                             if len(refs) != 1 or not HANDOFF_ID.fullmatch(refs[0]):
                                 return self.reply(request, 400, {"error":"Invalid package transfer identifier."})
@@ -912,17 +939,21 @@ class LiveryLabServer:
                             try:
                                 exporter = exporter_for_handoff(refs[0], config["vehicle"], [s["section"] for s in config["sections"]])
                             except HandoffError as exc:
-                                return self.reply(request, exc.status, {"error":str(exc)})
+                                return self.reply(request, exc.status, {"error":str(exc), "code":
+                                    "template-busy" if exc.status == 503 else "template-invalid"})
                         if exporter is None:
                             return self.reply(request, 409, {"error": "Launch with an owned, same-car save export template first."})
+                        def fitted_geometry(parts, sections):
+                            from .fitted_export import verify_fitted_sections
+                            verify_fitted_sections(prepared, assets, workspace, parts, sections)
                         if relative == "api/export-package":
                             if not isinstance(value, dict) or set(value) != {"project", "title"}:
                                 raise ValidationError("Expected a project and a livery name.")
                             game = self.car_workspace.game_root if self.car_workspace else None
-                            result = exporter.export_package(value["project"], value["title"], game_folder=game,
+                            result = exporter.export_package(value["project"], value["title"], game_folder=game, fitted_geometry=fitted_geometry,
                                 vehicle_index_cache=self.session_data_root / "package-vehicle-index.json" if game else None)
                             return self.reply(request, 200, result, "application/vnd.kfps.livery+zip")
-                        result = exporter.export(value)
+                        result = exporter.export(value, fitted_geometry=fitted_geometry)
                         return self.reply(request, 200, result, "application/zip")
                     result = self.renderer(value)
                     return self.reply(request, 200, result)
@@ -939,6 +970,7 @@ class LiveryLabServer:
                                                  "host_vinyl_handoff": HOST_VINYL_HANDOFF_READY,
                                                  "host_layout_handoff": True,
                                                  "host_package_template": True,
+                                                 "library_template_picker": True,
                                                  "host_project_handoff": True,
                                                  "host_garage_build": True,
                                                  "host_theme_handoff": True, "ui_theme_persistence": True,
@@ -971,6 +1003,8 @@ class LiveryLabServer:
                     mime = "text/javascript" if path.suffix in (".js", ".mjs") else mimetypes.guess_type(name)[0] or "text/plain"
                     return self.reply(request, 200, path.read_bytes(), mime)
             self.reply(request, 404, {"error": "File not available."})
+        except HandoffError as exc:
+            self.reply(request, exc.status, {"error": str(exc)})
         except StorageError as exc:
             self.reply(request, exc.status, exc.response())
         except (CarError, SourceEditError, RecoveryError, ConfirmationError, LanguageError, PreviewError) as exc:

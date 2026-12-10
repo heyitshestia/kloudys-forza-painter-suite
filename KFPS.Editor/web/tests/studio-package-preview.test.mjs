@@ -38,7 +38,7 @@ function fixture({quality='sharp',count=10,masks=0,budget=512*1024**2,failAt=0,s
     },
     async decodeVinylPreview(result,q,masked){const id=result.shapes[0].id;
       return {close:()=>closed.push(id),...(masked?{maskCoverage:{close:()=>closed.push(`mask${id}`)}}:{})};},
-    currentVehicleParts:()=>({...parts}),setVehicleParts:value=>{parts=value;},retainParts(){},
+    currentVehicleParts:()=>({...parts}),setVehicleParts:value=>{parts=value;},retainParts(){},cancelPendingArtworkExport(){},
     paintSection(section,q,cache,images,target,document){
       assert.equal(document.vinyls.length,count);painted.push(section.section);cache.set(section.section,canvas());
     },

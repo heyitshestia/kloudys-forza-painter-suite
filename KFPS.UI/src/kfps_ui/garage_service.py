@@ -7,7 +7,9 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog
 
-from .garage_index import (GarageError, GarageStore, PARTS, atomic_json, compare_builds,
+from tools.livery.model_discovery import ModelChoiceRequired, preference_path
+
+from .garage_index import (GarageError, GarageModelMissing, GarageStore, PARTS, atomic_json, compare_builds,
                            match_livery, available_livery_models, profile_identity, read_json, body_snapshot, resolve_body_vehicle, log_body_launch,
                            artwork_identity, artwork_fingerprint)
 from .experimental.full_livery.paths import FullLiveryPaths
@@ -79,6 +81,7 @@ class GarageService(QObject):
         self._catalogue_stamp = None
         self._catalogue = {}
         self._catalogue_game = None
+        self._catalogue_label_source = None
         self._catalogue_source_stamp = None
         self._catalogue_status = ""
         self._catalogue_busy = False
@@ -98,6 +101,9 @@ class GarageService(QObject):
         self._thread = None
         self._build_row = None
         self._build_serial = 0
+        self._model_choice = None
+        self._model_missing = False
+        self._resolved_model_source = {}
         self._last_scan_ms = 0
         self._last_scan_reused = False
         self._cancel = threading.Event()
@@ -168,6 +174,14 @@ class GarageService(QObject):
 
     @Property(str, notify=changed)
     def catalogueStatus(self): return self._catalogue_status
+
+    @Slot(int, str, result=str)
+    def exactCarTitle(self, car_id, model_code):
+        row = self._catalogue.get(car_id, {})
+        if (self._catalogue_label_source != self.liveries.gameFolder or not model_code
+                or str(row.get("modelCode", "")).casefold() != model_code.casefold()):
+            return ""
+        return str(row.get("title") or "")
 
     @Property(int, notify=changed)
     def visibleCount(self): return self._model.rowCount()
@@ -449,6 +463,7 @@ class GarageService(QObject):
             self.changed.emit()
             return
         self._catalogue = {row["carId"]: dict(row) for row in result["cars"]}
+        self._catalogue_label_source = result["game"]
         self._catalogue_source_stamp = result.get('sourceStamp')
         self._catalogue_status = result.get("status", "")
         self._sources_dirty = True
@@ -811,6 +826,8 @@ class GarageService(QObject):
             return
         if self._selected != ident:
             self._build_serial += 1
+            self._model_choice = None
+            self._model_missing = False
             self._selected = ident
             self._match_cache = None
             self.changed.emit()
@@ -964,6 +981,60 @@ class GarageService(QObject):
     def openStudio(self):
         self._open_build("studio")
 
+    @Property("QVariantList", notify=changed)
+    def modelChoices(self):
+        pending = self._model_choice
+        if not self._choice_current(pending):
+            return []
+        return list(pending["models"])
+
+    @Property(bool, notify=changed)
+    def modelMissing(self):
+        return self._model_missing
+
+    @Slot()
+    def linkModelSource(self):
+        if self._model_missing and not self._busy and not self._closed:
+            self.liveries.chooseGameFolder()
+
+    def _choice_current(self, pending):
+        return (pending is not None and pending["serial"] == self._build_serial
+                and pending["selected_id"] == self._selected
+                and (pending["row"] is self._row() if not pending["stock"] else
+                     any(row is pending["row"] for row in self._ordered_rows))
+                and pending["game"] == str(getattr(self.liveries, "gameFolder", "") or ""))
+
+    @Property("QVariantMap", notify=changed)
+    def resolvedModelSource(self):
+        return dict(self._resolved_model_source)
+
+    @Property("QVariantMap", notify=changed)
+    def modelChoiceDetails(self):
+        return self._model_choice["details"] if self._choice_current(self._model_choice) else {}
+
+    @Slot()
+    def reviewModelSource(self):
+        self._open_build("source")
+
+    @Slot()
+    def cancelModelChoice(self):
+        self._model_choice = None
+        self._status = "Model selection cancelled"
+        self.changed.emit()
+
+    @Slot(str, bool)
+    def chooseModelSource(self, code, remember):
+        pending = self._model_choice
+        if self._busy or self._closed:
+            return
+        if not self._choice_current(pending) or code not in pending["models"]:
+            self._model_choice = None
+            self._status = "The selected car or model source changed. Open it again."
+            self.changed.emit()
+            return
+        self._open_build(pending["target"], pending["artwork"], pending["artwork_stamp"],
+                         selection=(pending["revision"], code), remember=remember)
+
     @Slot(str, str)
     def openArtwork(self, path, kind):
         if self._busy or self._closed:
@@ -981,18 +1052,18 @@ class GarageService(QObject):
             return
         self._open_build("artwork", choice, stamp)
 
-    def _open_build(self, target, artwork=None, artwork_stamp=None):
+    def _open_build(self, target, artwork=None, artwork_stamp=None, *, selection=None, remember=False):
         row = self._row()
         stock = row is None
         if stock:
             row = next((r for r in self._ordered_rows if r["instanceId"] == self._selected and not r["owned"]), None)
         if self._busy or self._closed or not row or (stock and artwork):
             return
+        self._model_choice = None
+        self._model_missing = False
         try:
             snapshot = None if stock else body_snapshot(row)
             game = str(getattr(self.liveries, "gameFolder", "") or "")
-            if not game:
-                raise GarageError("Choose the local FH6 game folder before opening a Garage build.")
         except GarageError as error:
             self._status = str(error)
             log_body_launch(self.log, target, "rejected")
@@ -1006,15 +1077,27 @@ class GarageService(QObject):
         self._busy, self._status = True, "Resolving stock car..." if stock else "Resolving selected Garage build..."
         log_body_launch(self.log, target, "requested", snapshot)
         self.changed.emit()
+        model = self._catalogue.get(row["carId"], {}).get("modelCode") if stock else None
+        year = self._catalogue.get(row["carId"], {}).get("year")
         def work():
             result = {"target": target, "snapshot": snapshot, "serial": serial, "game": game,
                       "selected_id": selected_id, "stock": stock, "artwork": artwork}
             try:
                 if artwork:
                     result["artwork_hash"] = artwork_fingerprint(artwork["path"], artwork["kind"], artwork_stamp, cancel)
-                model = self._catalogue.get(row["carId"], {}).get("modelCode") if stock else None
-                asset = resolve_body_vehicle(game, paths.vehicle_index, row["carId"], model_code=model, cancel_event=cancel)
+                options = {"selection": selection} if selection else {"review": True} if target == "source" else {}
+                proof = {}
+                asset = resolve_body_vehicle(game, paths.vehicle_index, row["carId"], model_code=model,
+                                             cancel_event=cancel, app_root=self.paths.app_root, launch_source=proof, year=year, **options)
                 result["identity"] = {"car_id": asset.car_id, "model_code": asset.model_code}
+                result["model_source"] = proof
+                if selection:
+                    result["choice_path"] = preference_path(paths.vehicle_index, game, row["carId"], model or "")
+                    result["receipt"] = {"model": selection[1], "revision": selection[0]} if remember else None
+            except ModelChoiceRequired as exc:
+                result.update(models=exc.models, details=exc.details, revision=exc.revision, row=row, artwork_stamp=artwork_stamp)
+            except GarageModelMissing as exc:
+                result.update(error=str(exc), model_missing=True)
             except InterruptedError:
                 result["error"] = "Garage build launch cancelled"
             except GarageError as exc:
@@ -1041,9 +1124,26 @@ class GarageService(QObject):
             self._status = "The linked game folder changed. Open the Garage build again."
         elif result.get("error"):
             self._status = result["error"]
+            self._model_missing = bool(result.get("model_missing"))
+        elif "models" in result:
+            self._model_choice = result
+            self._status = "Review the local model source" if result["target"] == "source" else "Choose the local model source to continue"
         else:
+            if "choice_path" in result:
+                try:
+                    if result["receipt"] is not None:
+                        atomic_json(result["choice_path"], result["receipt"])
+                    else:
+                        result["choice_path"].unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    self._status = "Could not update the local model preference. No car was opened."
+                    self.changed.emit()
+                    return
             self._status = "Opening selected body build; no artwork included"
-            if result.get("stock"):
+            self._resolved_model_source = result["model_source"]
+            if result["target"] == "source":
+                self._status = "Model source preference updated"
+            elif result.get("stock"):
                 self._status = "Opening stock body; no artwork included"
                 signal = self.stockStudioRequested if result["target"] == "studio" else self.stockPreviewRequested
                 signal.emit(result["identity"])
@@ -1059,11 +1159,13 @@ class GarageService(QObject):
             else:
                 self.previewRequested.emit(result["identity"], result["snapshot"])
         log_body_launch(self.log, result["target"], "cancelled" if self._cancel.is_set() or not selected
-                        else "unavailable" if result.get("error") or game_changed else "handoff", result["snapshot"])
+                        else "unavailable" if result.get("error") or game_changed or "models" in result
+                        else "handoff", result["snapshot"])
         self.changed.emit()
 
     def close(self):
         self._closed = True
+        self._model_choice = None
         self._cancel.set()
         self._catalogue_cancel.set()
         self._build_row = None

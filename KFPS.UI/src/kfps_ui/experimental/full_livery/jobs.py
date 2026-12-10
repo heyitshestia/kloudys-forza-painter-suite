@@ -762,6 +762,7 @@ def install_package(paths: JobPaths, payload: dict[str, Any], cancel_event) -> d
         scan_roots=_scan_roots(str(payload.get("save_root") or "")),
         destination=str(payload.get("save_root") or "").strip() or None,
         expected_destination=expected,
+        reviewed_manifest=payload.get("reviewed_manifest"),
         backup_root=paths.recovery / "install-backups",
         expected_model_code=asset.model_code,
         cancel_event=cancel_event,
@@ -809,6 +810,9 @@ def clear_cache(paths: JobPaths, _payload: dict[str, Any], _cancel_event) -> dic
             "preserved_entries": int(studio.get("preserved_entries", 0))}
 
 
+from .operations import resolve_package_studio_model
+
+
 OPERATIONS = {
     "link-game": link_game,
     "refresh-packages": refresh_packages,
@@ -821,6 +825,7 @@ OPERATIONS = {
     "resolve-install-destination": resolve_install_destination,
     "install-package": install_package,
     "prepare-mesh": prepare_mesh,
+    "resolve-package-model": resolve_package_studio_model,
     "prepare-garage": prepare_garage,
     "clear-cache": clear_cache,
 }

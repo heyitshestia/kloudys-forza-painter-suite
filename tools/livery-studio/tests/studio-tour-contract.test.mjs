@@ -17,6 +17,9 @@ const tokens=value=>value.match(/\{\d+\}/g)?.sort()||[];
 test('quick tour follows the workflow from choosing a car to installing a separate design',()=>{
   assert.deepEqual(studioTourSteps.map(step=>step.id),['car','import','transform','inspection','parts','save','export','install']);
   assert(Object.isFrozen(studioTourSteps));
+  assert.match(studioTourSteps.find(s=>s.id==='parts').body,/fitted while exporting/);
+  assert.match(studioTourSteps.find(s=>s.id==='parts').body,/verified unchanged from stock/);
+  assert.match(html.match(/<dialog id="packageDialog"[\s\S]*?<\/dialog>/)[0],/Parts stay in your project, not in the package/);
   for(const step of studioTourSteps){
     assert(Object.isFrozen(step));assert.match(step.selector,/^[#.][\w-]+$/);
     assert(step.title&&step.body);

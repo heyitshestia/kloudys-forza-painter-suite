@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'none'">
+<title>Boundary pen | KFPS Research</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#171a1c;color:#e8e9e9;font:14px system-ui,sans-serif}
+main{height:100dvh;display:grid;grid-template-rows:auto auto 1fr auto}header,nav,footer{display:flex;align-items:center;gap:12px;padding:8px 14px;flex-wrap:wrap}
+header{background:#242729;border-bottom:1px solid #495050}h1{font-size:18px;margin:0 auto 0 0}
+nav{background:#202425;gap:7px}label{display:inline-flex;align-items:center;gap:5px}
+button,select,input{font:inherit;color:inherit;accent-color:#69d8ba}button,select,input[type=number]{background:#303737;border:1px solid #56605f;border-radius:4px;padding:5px}input[type=number]{width:54px}
+button{cursor:pointer;min-width:32px;height:32px;display:inline-grid;place-items:center}button:hover,button:focus-visible{border-color:#85e7c7}button:disabled{opacity:.42}
+svg{width:17px;height:17px}input[type=color]{width:32px;height:28px;padding:0;border:0}
+#stage{min-height:0;min-width:0;overflow:hidden}canvas{width:100%;height:100%;display:block;touch-action:none;cursor:crosshair}
+footer{font:12px ui-monospace,monospace;background:#252a2a;justify-content:space-between;min-height:32px}
+#message{color:#8ce5bb}@media(max-width:600px){header,nav,footer{padding:5px 7px;gap:5px}h1{font-size:15px}}
+</style></head>
+<body><main><header><h1>Boundary pen</h1>
+<input id="file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+<button id="open" data-icon="FolderOpen" title="Open local reference" aria-label="Open local reference">Open</button>
+<button id="undo" data-icon="Undo2" title="Undo stroke" aria-label="Undo stroke">Undo</button>
+<button id="redo" data-icon="Redo2" title="Redo stroke" aria-label="Redo stroke">Redo</button>
+<button id="fit" data-icon="Focus" title="Fit reference" aria-label="Fit reference">Fit</button>
+<button id="export" data-icon="Download" title="Export native geometry JSON" aria-label="Export native geometry JSON">Export</button>
+<button id="session" data-icon="Save" title="Export stroke centrelines" aria-label="Export stroke centrelines">Save paths</button>
+</header><nav aria-label="Tracing tools">
+<select id="tool" aria-label="Tool"><option value="pen">Freehand</option><option value="nodes">Place points</option><option value="pan">Pan</option></select>
+<button id="finish" data-icon="Check" title="Finish centreline (Enter)" aria-label="Finish centreline">Finish</button>
+<label><input id="snap" type="checkbox" checked title="Hold Alt for free placement">Snap</label>
+<label>Range <input id="tol" type="number" value="7" min="0" max="24" aria-label="Snap tolerance in CSS pixels"> px</label>
+<label>Nib <input id="width" type="number" min=".5" max="64" step=".5" value="4" aria-label="Diameter in image pixels"></label>
+<label><input id="pressure" type="checkbox" checked>Pressure</label>
+<input id="ink" type="color" value="#ebbd59" aria-label="Stroke colour">
+<label><input id="source" type="checkbox" checked>Reference</label>
+<label><input id="marks" type="checkbox" checked>Ink</label>
+</nav><div id="stage"><canvas id="canvas" tabindex="0" aria-label="Local tracing canvas"></canvas></div>
+<footer><span id="message" role="status">Ready</span><span id="stats"></span></footer></main>
+<script src="../../KFPS.Editor/web/vendor/lucide-icons.js"></script><script src="trace-core.js"></script><script src="trace-ui.js"></script>
+</body></html>

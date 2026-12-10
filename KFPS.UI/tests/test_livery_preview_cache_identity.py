@@ -27,6 +27,7 @@ from kfps_ui.experimental.full_livery import jobs, operations
 from tools.cgroup.shape_identity import VINYL_TYPE_BASES
 from tools.livery import vehicle_assets
 from tools.livery.package import validate_livery_inspection_artifact
+from model_archive_fixture import write_model
 
 
 class PreviewCacheIdentityTests(unittest.TestCase):
@@ -58,8 +59,7 @@ class PreviewCacheIdentityTests(unittest.TestCase):
         self.cancel = threading.Event()
 
     def _write_car(self, name, car_id):
-        with zipfile.ZipFile(self.cars / (name + ".zip"), "w") as archive:
-            archive.writestr(f"Scene/animations/Mojo/clip/carclips_{car_id}.clipd", b"fixture")
+        write_model(self.cars, name, car_id)
 
     def _write_source(self, color=(255, 80, 145, 255)):
         payload = bytearray(raster_livery_payload(raster_id=1, car_id=self.car_id))
@@ -105,6 +105,8 @@ class PreviewCacheIdentityTests(unittest.TestCase):
         }
         with (
             patch.object(operations, "studio_module", return_value=adapter),
+            patch.object(operations, "installed_game_sources", return_value=()),
+            patch.object(operations, "_studio_game_source", return_value=()),
             patch.object(operations.psutil, "virtual_memory",
                          return_value=SimpleNamespace(available=8 * 1024**3)),
         ):

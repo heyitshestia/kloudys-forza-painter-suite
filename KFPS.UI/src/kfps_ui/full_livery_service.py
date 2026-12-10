@@ -19,7 +19,7 @@ from tools.livery import (
 from tools.livery.vehicle_assets import (
     discover_fh6_game_folder,
 )
-from tools.livery.fh6_save_installer import FullLiveryInstallError, validate_destination_snapshot
+from tools.livery.fh6_save_installer import FullLiveryInstallError, manifest_identity, validate_destination_snapshot
 
 from .app_paths import AppPaths
 from .experimental.full_livery.catalog import FullLiveryCatalog
@@ -28,6 +28,7 @@ from .experimental.full_livery.feature_gate import FullLiveryFeatureGate
 from .experimental.full_livery.paths import FullLiveryPaths
 from .experimental.full_livery.protocol import write_json_atomic
 from .experimental.full_livery.resource_policy import LiveryMemoryBudget
+from .experimental.full_livery.selection import package_action, saved_action
 from .experimental.full_livery.thumbnails import source_grid_row
 from .experimental.full_livery.supervisor import (
     FullLiveryInspectorSupervisor,
@@ -47,6 +48,7 @@ class FullLiveryService(QObject):
     sourceSearchChanged = Signal()
     packageSearchChanged = Signal()
     installConfirmationReady = Signal()
+    packageStudioModelReady = Signal(str, "QVariantMap", str)
     _resultReady = Signal(object)
     _meshResultReady = Signal(object)
 
@@ -94,6 +96,7 @@ class FullLiveryService(QObject):
         self._status = "Experimental · " + self._gate.stage.title()
         self._summary = self._gate.describe()
         self._package_add_error = ""
+        self._open_package_error = ""
         self._install_confirmation = None
         self._install_confirmation_serial = 0
         self._install_task_destination = None
@@ -127,6 +130,8 @@ class FullLiveryService(QObject):
         self._selection_serial = 0
         self._source_preview_serial = 0
         self._mesh_serial = 0
+        self._model_launch = None
+        self._model_decision = {}
         self._catalog = FullLiveryCatalog(
             self._experiment_paths.catalog_file,
             self._experiment_paths.quarantine,
@@ -359,6 +364,16 @@ class FullLiveryService(QObject):
     def selectedSourceExportable(self):
         return bool((self._source_privacy.get(self._selected_source) or {}).get("exportable"))
 
+    @Property("QVariantMap", notify=changed)
+    def savedAction(self):
+        result = saved_action(self._source_privacy.get(self._selected_source),
+                              selected=bool(self._selected_source), can_export=self._gate.can_export)
+        if result["action"] == "export" and not self._game_folder:
+            return {**result, "needsGameFolder": True, "message":
+                    "This is a saved-livery preview. Use Export Selected to link the FH6 game folder "
+                    "for exact-car verification, then export the artwork and saved paint as a .kfpslivery."}
+        return result
+
     @Property(str, notify=changed)
     def selectedSourcePrivacyMessage(self):
         return str((self._source_privacy.get(self._selected_source) or {}).get("privacyDetail") or "")
@@ -369,19 +384,22 @@ class FullLiveryService(QObject):
 
     @Property(bool, notify=changed)
     def selectedPackageInstallable(self):
-        if not self._gate.can_install or not self._current_manifest:
-            return False
-        sharing = self._current_manifest.get("sharing") or {}
-        if sharing.get("exportable") is not True or sharing.get("preview_only") is True:
-            return False
-        members = {
-            str(item.get("path") or "")
-            for item in (self._current_manifest.get("files") or [])
-            if isinstance(item, dict)
-        }
-        if "source/fh6/header" not in members:
-            return False
-        return bool(compatibility_decision(self._current_manifest, "fh6").get("installable"))
+        return self._package_action()["action"] == "install"
+
+    def _package_action(self):
+        manifest = self._current_manifest
+        return package_action(manifest, selected=bool(self._selected_package or self._browsed_package),
+                              can_install=self._gate.can_install,
+                              decision=compatibility_decision(manifest, "fh6") if manifest else {},
+                              failure=self._open_package_error)
+
+    @Property("QVariantMap", notify=changed)
+    def packageAction(self):
+        result = self._package_action()
+        if result["action"] == "install" and not self._game_folder:
+            return {"state": "no-model-source", "message": "Choose the FH6 game folder so Garage can check this exact car.",
+                    "action": "choose-folder"}
+        return result
 
     @Property(str, notify=changed)
     def viewerUrl(self):
@@ -466,6 +484,12 @@ class FullLiveryService(QObject):
         livery = self._current_manifest.get("livery") or {}
         code = vehicle.get("model_code") or "Unresolved model"
         return f"{code} · car ID {livery.get('target_car_id') or '?'}"
+
+    @Property("QVariantMap", notify=changed)
+    def previewCarIdentity(self):
+        vehicle = (self._garage_preview or {}).get("identity") or self._current_manifest.get("vehicle") or {}
+        return {"carId": vehicle.get("car_id") or self.sourceDetails["carId"],
+                "modelCode": vehicle.get("model_code") or self.sourceDetails["modelCode"]}
 
     @Property(str, notify=changed)
     def selectedCounts(self):
@@ -680,6 +704,8 @@ class FullLiveryService(QObject):
         resume = self._resume_after_cancel and self._active and not self._tasks.running
         if result.get("kind") == "garage-mesh":
             self._apply_garage_result(result)
+        elif result.get("kind") == "studio-model":
+            self._apply_studio_model(result)
         elif str(result.get("kind") or "") == "mesh":
             self._meshResultReady.emit(result)
         else:
@@ -1165,6 +1191,7 @@ class FullLiveryService(QObject):
             self._tasks.cancel("source selection changed")
 
     def _reset_inspector_session(self) -> None:
+        self._open_package_error = ""
         self._viewer_url = ""
         self._stop_viewer_memory_guard()
         self._current_manifest = {}
@@ -1279,12 +1306,14 @@ class FullLiveryService(QObject):
             self.changed.emit()
             return
         metadata = self._source_privacy.get(str(source.resolve())) or {}
-        if not metadata or not bool(metadata.get("exportable")):
+        capability = self.savedAction
+        if capability["action"] != "export":
             self._status = "Export unavailable"
-            self._summary = (
-                str(metadata.get("privacyDetail") or "Scan FH6 saves again before exporting this livery.")
-            )
+            self._summary = capability["message"]
             self.changed.emit()
+            return
+        if capability.get("needsGameFolder"):
+            self.chooseGameFolder()
             return
         car_id = int(metadata.get("carId") or 0)
         if car_id <= 0:
@@ -1308,14 +1337,11 @@ class FullLiveryService(QObject):
         if self._closed or not self._active or self._running:
             return
         package = Path(self._selected_package)
-        if not package.is_file() or not self.selectedPackageInstallable:
+        capability = self.savedAction if self._selected_source else self.packageAction
+        if capability["action"] != "install" or not package.is_file():
             self._status = "Choose an installable FH6 package"
-            self._summary = "Only a verified package for its exact FH6 car can be installed."
-            self.changed.emit()
-            return
-        if not self._game_folder:
-            self._status = "FH6 folder required"
-            self._summary = "Choose this PC's FH6 folder so KFPS can verify the package's exact car."
+            self._summary = (capability["message"] if capability["action"] != "install" else
+                             "The package is no longer available. Choose package to select another.")
             self.changed.emit()
             return
         self._cancel_mesh_preparation()
@@ -1384,6 +1410,7 @@ class FullLiveryService(QObject):
         if not self._tasks.start(
             "install-package",
             self._worker_payload(package=str(package.resolve()), save_root=destination,
+                                 reviewed_manifest=manifest_identity(self._current_manifest),
                                  expected_destination=expected),
             kind="install",
             metadata={"install_notice": self._install_notice()},
@@ -1455,61 +1482,170 @@ class FullLiveryService(QObject):
         self._package_root.mkdir(parents=True, exist_ok=True)
         os.startfile(str(self._package_root))
 
-    def _prepare_local_mesh(self, manifest: dict[str, Any], package_path: str) -> None:
+    @Property("QVariantMap", notify=changed)
+    def packageModelDecision(self):
+        return {key: self._model_decision[key] for key in ("state", "choices", "message", "details")
+                if key in self._model_decision}
+
+    @Slot()
+    def resolvePackageForStudio(self):
+        self._request_studio_model(False)
+
+    @Slot()
+    def reviewPackageModel(self):
+        if self._closed or self.running or not self._active:
+            return
+        if self._selected_package and self._current_manifest:
+            self._prepare_local_mesh(self._current_manifest, self._selected_package, review=True)
+        else:
+            self._request_studio_model(True)
+
+    def _request_studio_model(self, review):
+        path = self._browsed_package
+        if (self._closed or not self._active or self.running or not self._gate.can_preview
+                or not self._available_package(path)):
+            return
+        self._cancel_mesh_preparation()
+        row = self._package_details[path]
+        self._model_launch = {"target": "review" if review else "studio", "package_path": path,
+                              "game_folder": self._game_folder, "car_id": row["carId"],
+                              "expected_model_code": row.get("modelCode") or ""}
+        self._dispatch_model_launch(review=review)
+
+    @Slot(str, bool)
+    def choosePackageModel(self, choice, remember):
+        context = self._model_launch
+        if (self.running or not self._model_launch_current() or self._model_decision.get("state") != "choice"
+                or choice not in self._model_decision["choices"]):
+            return
+        context["model_selection"] = [self._model_decision["revision"], choice]
+        context["remember"] = remember
+        self._dispatch_model_launch()
+
+    @Slot()
+    def cancelPackageModel(self):
+        if self._model_decision or self._model_launch and self._model_launch["target"] in ("studio", "review"):
+            self._cancel_mesh_preparation()
+            self._status, self._summary = "Model selection closed", "Open the selected car again to retry."
+            self.changed.emit()
+
+    def _model_launch_current(self):
+        ctx = self._model_launch
+        return (not self._closed and self._active and ctx and ctx["game_folder"] == self._game_folder
+                and ctx["package_path"] == (self._selected_package if ctx["target"] == "preview"
+                                            else self._browsed_package))
+
+    def _dispatch_model_launch(self, *, review=False):
+        ctx = self._model_launch
+        self._model_decision = {}
+        self._status, self._summary = "Checking model sources", "Checking the local car identity before opening it."
+        preview = ctx["target"] == "preview"
+        data = {k: v for k, v in ctx.items() if k not in ("target", "remember")}
+        if review:
+            data["model_review"] = True
+        self._running = True
+        self.changed.emit()
+        if not self._tasks.start("prepare-mesh" if preview else "resolve-package-model", data,
+                                 kind="mesh" if preview else "studio-model",
+                                 metadata={"package_path": ctx["package_path"], "request_serial": self._mesh_serial},
+                                 supersede=True):
+            self._sync_task_state()
+            self._status = "Model discovery could not start"
+            self.changed.emit()
+
+    def _accept_model_decision(self, value):
+        decision = value.get("model_decision") or {}
+        ctx = self._model_launch
+        if value.get("package_hash"):
+            ctx["expected_package_hash"] = value["package_hash"]
+        if decision.get("state") in ("choice", "missing"):
+            self._model_decision = decision
+            self._status = "Choose a model source" if decision["state"] == "choice" else "Exact car model missing"
+            self._summary = decision.get("message") or "Select the local source to use for this car."
+            self.changed.emit()
+            return False
+        if decision.get("state") != "ready":
+            return False
+        if "model_selection" in ctx:
+            from tools.livery.model_discovery import preference_path
+            pref = preference_path(self._experiment_paths.vehicle_index, ctx["game_folder"], ctx["car_id"],
+                                   ctx["expected_model_code"])
+            try:
+                if ctx.get("remember"):
+                    revision, choice = ctx["model_selection"]
+                    write_json_atomic(pref, {"revision": revision, "model": choice})
+                else:
+                    pref.unlink(missing_ok=True)
+            except OSError:
+                self._status, self._summary = "Model preference unavailable", "Could not update the preference. Retry."
+                self.changed.emit()
+                return False
+        self._model_decision = {}
+        return True
+
+    def _apply_studio_model(self, result):
+        if (not self._model_launch_current() or result.get("request_serial") != self._mesh_serial
+                or result.get("package_path") != self._model_launch["package_path"] or result.get("cancelled")):
+            return
+        if not result.get("ok"):
+            self._status, self._summary = "Model discovery unavailable", str(result.get("error") or "Retry model discovery.")
+            self.changed.emit()
+            return
+        value = result["payload"]
+        if self._accept_model_decision(value):
+            ctx, self._model_launch = self._model_launch, None
+            if ctx["target"] == "studio":
+                self.packageStudioModelReady.emit(ctx["package_path"], value["model_decision"], value["package_hash"])
+                self._status = "Opening package in Studio"
+            else:
+                self._status = "Model source preference updated"
+            self.changed.emit()
+
+    def _prepare_local_mesh(self, manifest: dict[str, Any], package_path: str, *, review=False) -> None:
         self._cancel_mesh_preparation()
         self._preview_evidence = {}
         if not self._gate.can_preview:
             return
-        if not self._game_folder:
-            self._status = "FH6 assets needed for 3D"
-            self._summary = "The package is valid. Choose the local FH6 game folder to resolve its inspection mesh."
-            self.changed.emit()
-            return
         package_id = str(manifest.get("package_id") or "")
         car_id = int((manifest.get("livery") or {}).get("target_car_id") or 0)
         vehicle = manifest.get("vehicle") or {}
-        request_serial = self._mesh_serial
-        self._running = True
-        self._status = "Preparing local chassis"
-        self._summary = "Preparing this car's geometry, materials and livery UV maps with the shared Studio renderer."
-        self.changed.emit()
-        self._tasks.start(
-            "prepare-mesh",
-            self._worker_payload(
+        self._model_launch = dict(target="preview", game_folder=self._game_folder,
                 package_id=package_id,
                 car_id=car_id,
                 expected_model_code=str(vehicle.get("model_code") or ""),
                 expected_archive_sha256=str(vehicle.get("archive_sha256") or ""),
+                model_year=vehicle.get("year"),
                 package_path=package_path,
                 quality_scale=4 if self._viewer_quality == 2 else 2,
-                source_path=self._active_source_preview,
-            ),
-            kind="mesh",
-            metadata={"package_path": package_path, "request_serial": request_serial},
-            supersede=True,
-        )
+                source_path=self._active_source_preview)
+        self._dispatch_model_launch(review=review)
 
     def _cancel_mesh_preparation(self) -> None:
         self._mesh_serial += 1
-        if self._tasks.current_operation in ("prepare-mesh", "prepare-garage"):
+        self._model_launch = None
+        self._model_decision = {}
+        if self._tasks.current_operation in ("prepare-mesh", "prepare-garage", "resolve-package-model"):
             self._tasks.cancel("mesh selection changed")
 
     @Slot("QVariantMap", "QVariantMap", result=bool)
-    def previewGarageBuild(self, identity, snapshot):
-        return self._preview_body(identity, snapshot, stock=False)
+    @Slot("QVariantMap", "QVariantMap", "QVariantMap", result=bool)
+    def previewGarageBuild(self, identity, snapshot, model_source=None):
+        return self._preview_body(identity, snapshot, stock=False, model_source=model_source)
 
     @Slot("QVariantMap", result=bool)
-    def previewStockCar(self, identity):
-        return self._preview_body(identity, None, stock=True)
+    @Slot("QVariantMap", "QVariantMap", result=bool)
+    def previewStockCar(self, identity, model_source=None):
+        return self._preview_body(identity, None, stock=True, model_source=model_source)
 
-    def _preview_body(self, identity, snapshot, *, stock):
+    def _preview_body(self, identity, snapshot, *, stock, model_source=None):
         if self._closed or not self._active or not self._gate.can_preview:
             return False
         from .garage_index import validate_vehicle_identity, validate_body_snapshot
         try:
             identity = validate_vehicle_identity(identity)
             snapshot = None if stock else validate_body_snapshot(snapshot)
-            if not self._game_folder:
+            game = model_source.get("game_root") if model_source else self._game_folder
+            if not game:
                 raise ValueError("Choose the local FH6 game folder before opening a Garage build.")
             if self._tasks.running and self._tasks.current_operation not in (
                     "prepare-mesh", "prepare-garage", "preview-source", "open-package"):
@@ -1526,13 +1662,16 @@ class FullLiveryService(QObject):
         self._selected_source = self._active_source_preview = ""
         fingerprint = "stock" if stock else snapshot["fingerprint"]
         self._garage_preview = {"identity": identity, "snapshot": snapshot, "fingerprint": fingerprint}
+        if model_source:
+            self._garage_preview["model_source"] = dict(model_source)
         self._running = True
         self._status = "Preparing stock car" if stock else "Preparing selected Garage body build"
         self._summary = "Stock body; no artwork included." if stock else "Fitted body parts only; no artwork included."
         log_body_launch(self.log, "preview", "queued", snapshot)
         self.changed.emit()
         accepted = self._tasks.start("prepare-garage",
-            {"game_folder": self._game_folder, "identity": identity,
+            {"game_folder": game, "identity": identity,
+             **({"model_source": dict(model_source)} if model_source else {}),
              **({"stock": True} if stock else {"garage_build": snapshot})}, kind="garage-mesh",
             metadata={"request_serial": self._mesh_serial, "garage_fingerprint": fingerprint},
             supersede=True)
@@ -1550,8 +1689,9 @@ class FullLiveryService(QObject):
         current = self._garage_preview
         if not current or self._running:
             return False
-        return (self.previewStockCar(current["identity"]) if current["snapshot"] is None else
-                self.previewGarageBuild(current["identity"], current["snapshot"]))
+        options = {"model_source": current["model_source"]} if current.get("model_source") else {}
+        return (self.previewStockCar(current["identity"], **options) if current["snapshot"] is None else
+                self.previewGarageBuild(current["identity"], current["snapshot"], **options))
 
     def _record_preview_cache(self, payload):
         usage = payload.get("cache_usage") or {}
@@ -1580,6 +1720,11 @@ class FullLiveryService(QObject):
                 or payload.get("garage_fingerprint") != current.get("fingerprint", (current["snapshot"] or {}).get("fingerprint"))):
             log_body_launch(self.log, "preview", "rejected", current["snapshot"])
             self._status, self._summary = "Garage build unavailable", "The prepared preview does not match the selected body build."
+            self.changed.emit()
+            return
+        if (payload.get("model_decision") or {}).get("state") == "missing":
+            self._model_decision = payload["model_decision"]
+            self._status, self._summary = "Exact car model missing", self._model_decision["message"]
             self.changed.emit()
             return
         try:
@@ -1656,6 +1801,8 @@ class FullLiveryService(QObject):
             if kind == "add-package":
                 self._status = "Package add failed"
                 self._package_add_error = self._summary
+            elif kind == "open-package":
+                self._open_package_error = self._summary
             self.log.append(f"Full-livery task failed: {self._summary}", "error")
             self._retain_install_task_destination(install_notice)
             self.changed.emit()
@@ -1917,6 +2064,9 @@ class FullLiveryService(QObject):
             or str(self._current_manifest.get("package_id") or "") != str(payload.get("package_id") or "")
         ):
             return
+        if "model_decision" in payload:
+            if not self._model_launch_current() or not self._accept_model_decision(payload):
+                return
         try:
             self._running = True
             self._status = "Starting isolated 3D viewer"

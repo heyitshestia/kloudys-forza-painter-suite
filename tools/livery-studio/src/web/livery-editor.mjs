@@ -149,7 +149,7 @@
 import { studioDiagnostics as diagnostics, projectCounts } from './diagnostics.mjs';
 import {createSourceEditMonitor,sourceEditStatusKey} from './source-edit-monitor.mjs';
 import {takePackageStartupHandoff} from './studio-bootstrap.mjs';
-import { sceneReady, updatePaintCanvas, sceneState, sceneDiagnosticMetrics, isSceneReady, currentVehicleParts, validatePartConfiguration, setVehicleParts, garageVehicleParts } from './livery-scene.js';
+import { sceneReady, updatePaintCanvas, sceneState, sceneDiagnosticMetrics, isSceneReady, currentVehicleParts, selectedVehicleParts, validatePartConfiguration, setVehicleParts, garageVehicleParts } from './livery-scene.js';
 import {validateGarageBuild} from './garage-build.mjs';
 import { createSurfaceEditor } from './surface-edit.mjs';
 import { initializeStudioTools } from './studio-tools.mjs';
@@ -165,7 +165,7 @@ import { confirmationSpec } from './confirmation-policy.mjs';
 import {t,sectionLabel,number,errorText} from './i18n.mjs';
 import {previewQuality,previewFootprint,checkPreviewQuality,scaledTransform} from './preview-quality.mjs';
 import {hasMasks,maskImageCount,closeVinylPreview,decodeVinylPreview,drawVinylPreview} from './vinyl-compositing.mjs';
-import { emptyProject, validateProject, serializeProject, sectionVinylJson, sectionShapeCount, placementMatrix, invertMatrix, mapPoint, sectionToPaint, createHistory, makePlacement, scalePlacement, movePlacementToSection, placementStepIndex, transformPlacement, MAX_VINYLS, MAX_PLACEMENTS, MAX_NATIVE_VINYL_SHAPES } from './layout-model.mjs';
+import { emptyProject, validateProject, artworkExportSnapshot, serializeProject, sectionVinylJson, sectionShapeCount, placementMatrix, invertMatrix, mapPoint, sectionToPaint, createHistory, makePlacement, scalePlacement, movePlacementToSection, placementStepIndex, transformPlacement, MAX_VINYLS, MAX_PLACEMENTS, MAX_NATIVE_VINYL_SHAPES } from './layout-model.mjs';
 
 const $ = id => document.getElementById(id), stop = new AbortController();
 const sectionCanvas = $('sectionCanvas'), sectionContext = sectionCanvas.getContext('2d');
@@ -214,6 +214,7 @@ let sourceDocumentId=crypto.randomUUID();
 // A local project can replace all artwork and still use the same car's template.
 // This binding belongs to the current car page, never the serialized project.
 let packageTemplateId=null;
+let pendingArtworkExport=null, exportNoticeRevision=0;
 let commandRevision=0;
 let snapGuide=null;
 let carCatalogue=[],carCurrent=null,carPicked=null,carJob=null,carWorking=false,carCommitting=false,carCancelRequested=false,navigationAuthorized=false;
@@ -221,14 +222,15 @@ function interactionBusy() { return busy || saveWorking || sessionLoading || ses
 function canPreview() { return !previewError&&isSceneReady(); }
 function editBlocked() { return interactionBusy()||!canPreview(); }
 function requirePreview() { if(!canPreview())throw Error('The preview is unavailable. Save the current layout, then reload the preview.'); }
-const componentExportReason = 'Configured body/parts are saved in the layout, but experimental game export cannot yet encode/verify them. Restore stock preview to export artwork against template.';
+const fittedExportNotice = 'Full-car export requires artwork sections with the same mapped surfaces as stock. Parts stay in your project, not in the package.';
 function nonstockPreview() { return Object.keys(project?.vehicle_parts||{}).length>0||Object.keys(currentVehicleParts()).length>0; }
 function retainParts(value) { if(Object.keys(value||{}).length)project.vehicle_parts=structuredClone(value);else delete project.vehicle_parts; }
 function message(text, error = false) { if(error)diagnostics.emit('error',{error_code:'operation'}); $('notice').textContent = error?errorText(text):t(text); $('notice').classList.toggle('error', error); }
-function experimentMessage(text, error = false) {
+function experimentMessage(text, error = false, reveal = true) {
+  exportNoticeRevision++;
   text=error?errorText(text):t(text);experimentNotice=text;experimentError=error;
   $('experimentStatus').textContent=text;$('experimentStatus').classList.toggle('error',error);
-  if(error){$('exportDetails').open=true;workspacePanels?.reveal('exportDetails',{force:true});}
+  if(error&&reveal){$('exportDetails').open=true;workspacePanels?.reveal('exportDetails',{force:true});}
 }
 function snapshot() { return { vinylIds: project.vinyls.map(v => v.id), placements: structuredClone(project.placements), selected,selectedIds:[...selectedIds],authoring:structuredClone(project.authoring||null), vehicle_parts:structuredClone(project.vehicle_parts||{}) }; }
 function current() { return project.placements.find(p => p.id === selected); }
@@ -577,7 +579,9 @@ function initializeCommandSearch() {
       ['exportPackage','Export livery package'],['exportExperiment','Export experimental ZIP'],['chooseCar','Choose car'],['undo','Undo'],['redo','Redo'],
       ['reset','Reset view'],['modeOrbit','Orbit'],['showTheme','Appearance'],['showShortcuts','Keyboard shortcuts'],['showStudioTour','Livery Studio tour'],['openStudioManual','Manual'],
     ].map(([key,label])=>({key,label,shortcut:()=>$(key)?.dataset.commandShortcut||'',
-      reason:()=>key==='exportSection'&&config.section_vinyl_export===true&&!project.placements.some(p=>p.section===$('section').value&&p.visible&&p.opacity>0)
+      reason:()=>numericEdited.size&&(key==='exportPackage'||key==='exportExperiment')
+        ?t('Finish or cancel the numeric edit before exporting artwork.')
+        :key==='exportSection'&&config.section_vinyl_export===true&&!project.placements.some(p=>p.section===$('section').value&&p.visible&&p.opacity>0)
         ?t('No visible placements on this section.'):key==='editSource'&&(!selectedIds.length||config.source_editor_roundtrip!==true)
           ?t('Select a placement with source editing available.'):''}))});
 }
@@ -988,6 +992,16 @@ function refreshSources(blocked) {
   preview.setAttribute('aria-label',source?t`${source.name} source preview`:t('No vinyl source selected'));
   $('sourceInfo').textContent=source?t`${source.shapes.length} shapes / ${project.placements.filter(p=>p.vinylId===source.id).length} uses`:t('0 sources');
 }
+function refreshArtworkExportButtons() {
+  const canExport=!!packageTemplateId||config.experimental_export?.enabled===true;
+  const hasArtwork=project.placements.some(p=>p.visible&&p.opacity>0);
+  $('exportExperiment').disabled=interactionBusy()||!!pendingArtworkExport||!canExport||!hasArtwork;
+  $('exportPackage').hidden=config.livery_package_export!==true;
+  $('exportPackage').disabled=$('exportPackage').hidden||$('exportExperiment').disabled;
+  const reason=config.experimental_export?.reason;
+  $('exportExperiment').title=!canExport?errorText(reason||'Experimental export is unavailable.'):t(!hasArtwork?'Add visible artwork before exporting.':'Download an experimental ZIP for isolated testing');
+  $('exportPackage').title=!canExport?t(config.library_template_picker===true?'This project has no matching template. Choose package to export a full livery.':'Open your own same-car package from Garage first.'):!hasArtwork?$('exportExperiment').title:t('Save a .kfpslivery for Garage. Nothing is installed or uploaded.');
+}
 function refresh() {
   if (!project) return;
   normaliseSelection();
@@ -1011,21 +1025,20 @@ function refresh() {
   $('undo').disabled=editingBlocked||!history.canUndo; $('redo').disabled=editingBlocked||!history.canRedo;
   $('importVinyl').disabled=editingBlocked; $('openProject').disabled=editingBlocked; $('saveProject').disabled=saveWorking||blocked&&!previewError;
   const experiment=config.experimental_export, canExport=!!packageTemplateId||experiment?.enabled===true;
+  $('chooseExportTemplate').hidden=config.library_template_picker!==true;
+  $('chooseExportTemplate').disabled=blocked;
   $('openSaveArtwork').disabled=editingBlocked||experiment?.template_layout_available!==true;
-  const componentBlocked=nonstockPreview();
-  $('resetParts').disabled=editingBlocked||!componentBlocked;
-  $('exportExperiment').disabled=blocked||componentBlocked||!canExport||!project.placements.length;
-  $('exportPackage').hidden=config.livery_package_export!==true;
-  $('exportPackage').disabled=$('exportPackage').hidden||$('exportExperiment').disabled;
+  const fitted=nonstockPreview();
+  $('resetParts').disabled=editingBlocked||!fitted;
+  refreshArtworkExportButtons();
   const reason=errorText(typeof experiment?.reason==='string'?experiment.reason:'No save template supplied.');
   const templateReason=typeof experiment?.template_layout_reason==='string'&&experiment.template_layout_reason.trim()?errorText(experiment.template_layout_reason):reason||t('Save artwork is unavailable.');
   $('openSaveArtwork').title=experiment?.template_layout_available===true?t('Open artwork from the read-only save template'):templateReason;
-  $('exportExperiment').title=componentBlocked?t(componentExportReason):!canExport?reason||t('Experimental export is unavailable.'):t(!project.placements.length?'Add at least one placement before exporting':'Download an experimental ZIP for isolated testing');
-  $('exportPackage').title=!canExport?t('Open your own same-car package from Garage first.'):componentBlocked||!project.placements.length?$('exportExperiment').title:t('Save a .kfpslivery for Garage. Nothing is installed or uploaded.');
   const count=Number.isInteger(experiment?.template_shape_count)&&experiment.template_shape_count>=0?experiment.template_shape_count:null;
   $('experimentStatus').textContent=experimentNotice||(experiment?.template_layout_available!==true?templateReason:experiment?.enabled===true?t`Save template${count===null?'':t`: ${count} shapes`}. Game acceptance is unverified.`:reason||t('Experimental export is unavailable.'));
   if(packageTemplateId&&!experimentNotice)$('experimentStatus').textContent=t('Garage package template active for this car in this window.');
-  if(componentBlocked)$('experimentStatus').textContent+=' '+t(componentExportReason);
+  if(!canExport&&!experimentNotice&&config.library_template_picker===true)$('experimentStatus').textContent=t('This project has no matching template. Choose package to export a full livery.');
+  if(fitted&&canExport&&!experimentNotice)$('experimentStatus').textContent+=' '+t(fittedExportNotice);
   $('experimentStatus').classList.toggle('error',experimentError);
   $('section').disabled=blocked;
   const p=current(),selectionLocked=selectedIds.some(locked); $('properties').disabled=!canPreview()||busy||saveWorking||!!drag||transform?.kind==='surface'||!p||selectionLocked;
@@ -1107,10 +1120,6 @@ async function confirmReplace() {
   const dialog=$('confirmOpen'); dialog.returnValue='cancel'; dialog.showModal();
   return new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='replace'),{once:true}));
 }
-async function confirmExperiment() {
-  const dialog=$('confirmExperiment');dialog.returnValue='cancel';dialog.showModal();
-  return new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='export'),{once:true}));
-}
 function beginExternalPicker(kind,options={}) {
   if(disposed||interactionBusy())return;
   const documentId=sourceDocumentId,revision=fingerprint();
@@ -1166,6 +1175,7 @@ async function openFile(file,options={}) {
     throw error;
   }
   const adjusted=quality!==activeQuality,oldImages=images,oldSections=sectionCanvases,oldAtlas=atlas;
+  cancelPendingArtworkExport();
   project=next;images=nextImages;sectionCanvases=nextSections;atlas=nextAtlas;atlasContext=atlas.getContext('2d');
   experimentNotice='';experimentError=false;
   activeQuality=quality;previewAllocationBlocked=false;
@@ -1507,6 +1517,31 @@ async function exportSection() {
     throw error;
   }
 }
+async function chooseExportTemplate() {
+  const documentId=sourceDocumentId;
+  const current=()=>!disposed&&documentId===sourceDocumentId;
+  try {
+    const {packages}=await api('library-template');
+    if(!current())return;
+    const dialog=$('templateDialog'),select=$('templateChoices');
+    select.replaceChildren(...packages.map(({id,name})=>new Option(name,id)));
+    $('bindTemplate').disabled=!packages.length;
+    $('templateCar').textContent=packages.length
+      ?t('FH6: {0}. Only a verified package for this exact car can be used. Your artwork stays open.',config.vehicle.model_code)
+      :t('No Garage packages. In Garage, use Export Selected on your saved livery or Add Package, then try again.');
+    dialog.returnValue='cancel';
+    dialog.showModal();
+    const accepted=await new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='bind'),{once:true}));
+    if(!accepted||!current())return;
+    const {ref}=await api('library-template',{id:select.value});
+    if(!current())return;
+    if(!/^[a-f0-9]{128}$/.test(ref))throw Error('Invalid package selection.');
+    packageTemplateId=ref;
+    experimentMessage('Garage package template active for this car in this window.');
+  } catch(error) {
+    if(current())experimentMessage(error.message,true);
+  }
+}
 async function openSaveArtwork() {
   if(config.experimental_export?.template_layout_available!==true)return;
   if(!await confirmReplace())return;
@@ -1518,38 +1553,65 @@ async function openSaveArtwork() {
     experimentMessage('Save artwork opened. The source template was not changed.');
   } catch(error) {if(!disposed)experimentMessage(error.message,true);throw error;}
 }
+function cancelPendingArtworkExport() {
+  const job=pendingArtworkExport;
+  if(!job)return;
+  pendingArtworkExport=null;
+  job.controller.abort();
+  if(job.dialog.open)job.dialog.close('cancel');
+}
 async function exportArtworkFile(asPackage) {
-  if((!packageTemplateId&&config.experimental_export?.enabled!==true)||!project.placements.length)return;
-  if(nonstockPreview()){experimentMessage(componentExportReason,true);return;}
-  let title='';
-  if(asPackage){
-    if(config.livery_package_export!==true)return;
-    const dialog=$('packageDialog'),input=$('packageTitle');
-    input.value=config.vehicle.model_code;dialog.returnValue='cancel';dialog.showModal();input.select();
-    const accepted=await new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='export'),{once:true}));
-    if(!accepted||disposed)return;
-    title=input.value.trim();
-    if(!title)throw Error('Enter a livery name of up to 64 characters.');
-  }else if(!await confirmExperiment())return;
-  if(nonstockPreview()){experimentMessage(componentExportReason,true);return;}
-  experimentMessage(asPackage?'Preparing livery package...':'Preparing experimental ZIP...');
+  if(disposed||pendingArtworkExport||interactionBusy()||handoffWorking||carWorking||sliderPointer||
+    document.querySelector('dialog[open]')||(!packageTemplateId&&config.experimental_export?.enabled!==true)||
+    (asPackage&&config.livery_package_export!==true)||!project.placements.some(p=>p.visible&&p.opacity>0))return;
+  if(numericEdited.size){message('Finish or cancel the numeric edit before exporting artwork.',true);return;}
+  const job={documentId:sourceDocumentId,template:packageTemplateId,controller:new AbortController(),
+    dialog:$(asPackage?'packageDialog':'confirmExperiment')};
+  pendingArtworkExport=job;
+  const current=()=>!disposed&&pendingArtworkExport===job&&sourceDocumentId===job.documentId;
+  let confirming=false,noticeRevision=exportNoticeRevision,focus=null;
+  const canReport=()=>current()&&packageTemplateId===job.template&&exportNoticeRevision===noticeRevision;
+  const revision=commandRevision;
   try {
-    const value=validateProject(project,config.vehicle,config.sections.map(s=>s.section));
-    const headers={'Content-Type':'application/json'};
-    if(packageTemplateId)headers['X-KFPS-Package-Handoff']=packageTemplateId;
+    const {value,headers}=artworkExportSnapshot(project,config.vehicle,config.sections.map(s=>s.section),
+      currentVehicleParts(),selectedVehicleParts(),job.template);
+    confirming=true;setBusy(true);
+    if(asPackage)$('packageTitle').value=value.vehicle.model_code;
+    job.dialog.returnValue='cancel';job.dialog.showModal();
+    if(asPackage)$('packageTitle').select();
+    await new Promise(resolve=>job.dialog.addEventListener('close',resolve,{once:true}));
+    if(!current()||job.dialog.returnValue!=='export')return;
+    const title=asPackage?$('packageTitle').value.trim():'';
+    if(asPackage&&!title)throw Error('Enter a livery name of up to 64 characters.');
+    confirming=false;setBusy(false);
+    focus=document.activeElement;
+    experimentMessage(asPackage?'Preparing livery package...':'Preparing experimental ZIP...');
+    noticeRevision=exportNoticeRevision;
     const response=await fetch(asPackage?'./api/export-package':'./api/export-experiment',{method:'POST',headers,
-      body:serializeProject(asPackage?{project:value,title}:value),signal:stop.signal});
+      body:serializeProject(asPackage?{project:value,title}:value),signal:job.controller.signal});
+    if(!current())return;
     if(!response.ok)throw await responseError(response);
     if(response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()!==(asPackage?'application/vnd.kfps.livery+zip':'application/zip'))throw Error(asPackage?'No valid livery package was returned.':'The server did not return an experimental ZIP. Nothing was downloaded.');
     const blob=await response.blob();
     if(!blob.size)throw Error(asPackage?'No valid livery package was returned.':'The experimental ZIP was empty. Nothing was downloaded.');
-    if(disposed)return;
-    const filename=asPackage?'KFPS-'+title.replace(/[<>:"/\\|?*]/g,'_')+'.kfpslivery':`${config.vehicle.model_code}.livery-experiment.zip`;
-    if(!await downloadBlob(blob,filename)){if(!disposed)experimentMessage(asPackage?'Package export cancelled.':'Experimental ZIP export cancelled.');return;}
-    if(disposed)return;
+    if(!current())return;
+    const filename=asPackage?'KFPS-'+title.replace(/[<>:"/\\|?*]/g,'_')+'.kfpslivery':`${value.vehicle.model_code}.livery-experiment.zip`;
+    if(!await downloadBlob(blob,filename)){if(canReport())experimentMessage(asPackage?'Package export cancelled.':'Experimental ZIP export cancelled.');return;}
+    if(!canReport())return;
     if(asPackage)experimentMessage(window.__kfpsStudioNativeDownloads===true?'Package ready. In Garage, choose Packages, then Add Package.':'Download started. Once it finishes, choose Add Package in Garage.');
     else experimentMessage('Experimental ZIP downloaded. Game acceptance is unverified; nothing was installed.');
-  } catch(error) {if(!disposed)experimentMessage(error.message,true);throw error;}
+  } catch(error) {
+    if(canReport()){
+      if(job.template&&error.code==='template-invalid')packageTemplateId='';
+      const reveal=confirming||(!interactionBusy()&&!numericEdited.size&&commandRevision===revision&&document.activeElement===focus&&!document.querySelector('dialog[open]'));
+      experimentMessage(error.message,true,reveal);
+    }
+  } finally {
+    if(pendingArtworkExport===job){
+      pendingArtworkExport=null;
+      if(!disposed){if(confirming)setBusy(false);else refreshArtworkExportButtons();}
+    }
+  }
 }
 function edit(callback) { if(editBlocked()||disposed||!flushNumeric())return; const before=snapshot(); callback(); commit(before); markAll(); }
 function run(callback, label='') { return async()=>{if(interactionBusy()||disposed||!flushNumeric())return; activeWebOperation=label;setBusy(true);try{await callback();}catch(error){if(!disposed)message(error.message,true);}finally{activeWebOperation='';if(!disposed)setBusy(false);}}; }
@@ -1577,7 +1639,7 @@ async function initialize() {
   config=await api('editor-config'); await sceneReady;
   if(disposed||stop.signal.aborted)throw Error('The editor is closed.');
   if(!isSceneReady())throw Error('The car renderer could not start.');
-  project=emptyProject(config.vehicle); saved=fingerprint();
+  project=emptyProject(config.vehicle); retainParts(currentVehicleParts()); saved=fingerprint();
   await initializePreviewQuality();
   if(disposed||stop.signal.aborted)throw Error('The editor is closed.');
   for(const section of config.sections)for(const id of ['section','placementSection']){const option=document.createElement('option');option.value=section.section;option.textContent=sectionLabel(section.section); $(id).append(option);}
@@ -1653,8 +1715,15 @@ async function initialize() {
   $('saveRecovery').addEventListener('click',saveProject);
   $('reloadPreview').addEventListener('click',()=>{if(disposed||interactionBusy())return;if(changed()){message('Save the layout before reloading the preview.',true);return;}window.location.reload();});
   $('openSaveArtwork').addEventListener('click',run(openSaveArtwork));
-  $('exportPackage').addEventListener('click',run(()=>exportArtworkFile(true),'Preparing livery package...'));
-  $('exportExperiment').addEventListener('click',run(()=>exportArtworkFile(false),'Preparing experimental ZIP...'));
+  // Intercept before blur or the inspector's command-reveal handler can commit a draft.
+  for(const type of ['pointerdown','click'])$('authoring').addEventListener(type,event=>{
+    if(!numericEdited.size||!event.target.closest?.('#inspector-tab-project,#exportPackage,#exportExperiment'))return;
+    event.preventDefault();event.stopImmediatePropagation();
+    if(type==='click')message('Finish or cancel the numeric edit before exporting artwork.',true);
+  },{capture:true,signal:stop.signal});
+  $('exportPackage').addEventListener('click',()=>void exportArtworkFile(true));
+  $('exportExperiment').addEventListener('click',()=>void exportArtworkFile(false));
+  $('chooseExportTemplate').addEventListener('click',run(chooseExportTemplate));
   $('resetParts').addEventListener('click',()=>{
     if(editBlocked()||disposed||!flushNumeric())return;
     const before=snapshot();retainParts(setVehicleParts({}));commit(before);
@@ -1805,7 +1874,7 @@ window.addEventListener('kfps-theme-applied',()=>{if(project&&!disposed&&canPrev
 window.addEventListener('pagehide',()=>sourceMonitor.stop(),{once:true});
 document.addEventListener('visibilitychange',handlePreviewVisibility,{signal:stop.signal});
 window.addEventListener('pagehide',()=>clearTimeout(inactivePreviewTimer),{once:true});
-window.addEventListener('pagehide',()=>{disposed=true;projectStorage?.dispose();confirmations?.dispose();for(const url of nativeDownloads.keys())nativeDownloadFinished(url,{status:'cancelled'});surface?.dispose();surface=null;tools?.dispose();inspection?.dispose();window.removeEventListener('kfps-component-selection',componentSelectionChanged);stop.abort();if(queued)cancelAnimationFrame(queued);queued=0;releasePreview(images,sectionCanvases,atlas);sources.clear();releaseArtworkButtons(sourceButtons);releaseArtworkButtons(placementButtons);sourceButtons.clear();placementButtons.clear();sectionCanvas.width=sectionCanvas.height=1;$('sourcePreview').width=$('sourcePreview').height=1;
+window.addEventListener('pagehide',()=>{disposed=true;cancelPendingArtworkExport();projectStorage?.dispose();confirmations?.dispose();for(const url of nativeDownloads.keys())nativeDownloadFinished(url,{status:'cancelled'});surface?.dispose();surface=null;tools?.dispose();inspection?.dispose();window.removeEventListener('kfps-component-selection',componentSelectionChanged);stop.abort();if(queued)cancelAnimationFrame(queued);queued=0;releasePreview(images,sectionCanvases,atlas);sources.clear();releaseArtworkButtons(sourceButtons);releaseArtworkButtons(placementButtons);sourceButtons.clear();placementButtons.clear();sectionCanvas.width=sectionCanvas.height=1;$('sourcePreview').width=$('sourcePreview').height=1;
   // Recovery's own unload handler runs after this listener. Retain the gesture
   // busy state until then so an unfinished transform cannot be auto-saved.
   queueMicrotask(()=>{recovery?.dispose();transform=null;drag=null;});

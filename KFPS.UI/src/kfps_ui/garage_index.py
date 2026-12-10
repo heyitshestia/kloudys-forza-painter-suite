@@ -40,6 +40,10 @@ class GarageError(ValueError):
     pass
 
 
+class GarageModelMissing(GarageError):
+    pass
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      allow_nan=False).encode()).hexdigest()
@@ -90,24 +94,27 @@ def log_body_launch(log, target, outcome, snapshot=None):
                f"known_parts={known}; unknown_parts={present - known}", update_status=False)
 
 
-def resolve_body_vehicle(game_folder, vehicle_index, car_id, *, model_code=None, cancel_event=None):
-    from tools.livery.vehicle_assets import load_or_build_vehicle_asset_index
-    def cancelled():
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("Garage build launch cancelled")
-    cancelled()
-    if not game_folder:
-        raise GarageError("Choose the local FH6 game folder before opening a Garage build.")
-    if type(car_id) is not int or not 0 < car_id < 2**31:
-        raise GarageError("The selected Garage car identity is invalid.")
-    asset = load_or_build_vehicle_asset_index(game_folder, vehicle_index).get(car_id)
-    cancelled()
-    if asset is None or asset.car_id != car_id:
-        raise GarageError("The local FH6 installation has no exact archive for this Garage car.")
-    validate_vehicle_identity({"car_id": asset.car_id, "model_code": asset.model_code})
-    if model_code is not None and asset.model_code != model_code:
-        raise GarageError("The Garage car does not exactly match the local FH6 model. Refresh Garage and try again.")
-    return asset
+def resolve_body_vehicle(game_folder, vehicle_index, car_id, *, model_code=None, cancel_event=None,
+                         review=False, selection=None, app_root=None, launch_source=None, year=None):
+    from tools.livery.model_discovery import ModelChoiceRequired, ModelMissing, preference_path, resolve_model, source_proof
+    if not game_folder and app_root is None:
+        raise GarageModelMissing("Choose the local FH6 game folder before opening a Garage build.")
+    try:
+        from .experimental.full_livery.operations import model_sources
+        asset = resolve_model(game_folder, car_id, model_code=model_code, cancel=cancel_event,
+                              preference=preference_path(vehicle_index, game_folder, car_id, model_code or "")
+                              if vehicle_index and (app_root is not None or model_code is None) else None,
+                              other_games=model_sources(app_root) if app_root is not None else (),
+                              review=review, selection=selection, year=year)
+        if launch_source is not None:
+            launch_source.update(source_proof(asset, cancel_event))
+        return asset
+    except ModelChoiceRequired:
+        raise
+    except ModelMissing as exc:
+        raise GarageModelMissing(str(exc)) from exc
+    except ValueError as exc:
+        raise GarageError(str(exc)) from exc
 
 
 def profile_identity(source):

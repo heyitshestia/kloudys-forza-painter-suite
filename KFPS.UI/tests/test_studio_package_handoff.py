@@ -388,6 +388,10 @@ class PackageHandoffRouteTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.root = self.fixture.root
+        for key, path in (("LAB_ROOT", self.root), ("CONTROL", self.root / "runs/control")):
+            isolated = patch.object(bridge.launcher, key, path)
+            isolated.start()
+            self.addCleanup(isolated.stop)
         self.package = self.root / "fixture.kfpslivery"
         make_package(self.package)
         for target, value in (("LAB_ROOT", self.root), ("HANDOFF_ROOT", self.root / "runs/inbox")):

@@ -334,6 +334,11 @@ def build_install_destination(root: Path, *, car_id: int = 3304, creator_tag: by
     return containers
 
 
+def fixture_inventory(entries):
+    return [{"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in entries.items()]
+
+
 def build_install_package(path: Path, *, car_id: int = 3304, model_code: str = "TEST_CAR") -> dict:
     payload = installable_livery_payload(car_id=car_id)
     manifest = {
@@ -341,9 +346,11 @@ def build_install_package(path: Path, *, car_id: int = 3304, model_code: str = "
         "livery": {"title": "Install Fixture", "target_car_id": car_id, "logical_placement_count": 1},
         "vehicle": {"car_id": car_id, "model_code": model_code},
     }
+    entries = {"source/fh6/C_livery": _wrap_payload(payload), "source/fh6/header": destination_header(car_id=car_id)}
+    manifest["files"] = fixture_inventory(entries)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
-        bundle.writestr("source/fh6/C_livery", _wrap_payload(payload))
-        bundle.writestr("source/fh6/header", destination_header(car_id=car_id))
+        for name, data in entries.items():
+            bundle.writestr(name, data)
     return manifest
 
 
@@ -1407,6 +1414,12 @@ class FullLiveryPackageTests(unittest.TestCase):
                 "privacyDetail": "",
             }
             try:
+                self.assertTrue(service.savedAction["needsGameFolder"])
+                with patch.object(service, "chooseGameFolder") as choose, patch.object(service._tasks, "start") as worker:
+                    service.exportSelected()
+                    choose.assert_called_once_with()
+                    worker.assert_not_called()
+                service._game_folder = str(root / "local-fh6")
                 with (
                     patch("kfps_ui.full_livery_service.QFileDialog.getSaveFileName") as save_dialog,
                     patch.object(service._tasks, "start", return_value=True) as start,
@@ -1579,6 +1592,7 @@ class FullLiveryPackageTests(unittest.TestCase):
                 + draft_bytes[description_offset + 4 :]
             )
             published = root / "published.kfpslivery"
+            manifest["files"] = fixture_inventory(entries)
             with zipfile.ZipFile(published, "w", zipfile.ZIP_DEFLATED) as bundle:
                 for name, data in entries.items():
                     bundle.writestr(name, data)
@@ -1949,7 +1963,7 @@ class FullLiveryPackageTests(unittest.TestCase):
             mesh = root / "studio-cache" / "mesh" / "vehicle.glb"
             adapter.prepare_readonly.return_value = {"mesh_path": str(mesh), "readonly_descriptor": "shared-descriptor"}
             with (
-                patch("tools.livery.vehicle_assets.load_or_build_vehicle_asset_index", return_value={1: asset}),
+                patch.object(operations, "_package_model", return_value=(asset, {"state": "ready", "game_root": str(root)})),
                 patch.object(operations, "studio_module", return_value=adapter),
             ):
                 result = full_livery_jobs.prepare_mesh(

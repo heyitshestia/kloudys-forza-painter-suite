@@ -20,6 +20,8 @@ Item {
     property string garageLaunchTarget: ""
     readonly property var garage: typeof garageService !== "undefined" ? garageService : null
     onLibraryTabChanged: {
+        if (pageReady && libraryTab !== 1 && showGallery)
+            fullLiveryService.cancelPackageModel()
         detailsPopup.close()
         enterMyCars()
     }
@@ -188,23 +190,23 @@ Item {
         }
         function onPreviewRequested(identity, snapshot) {
             root.garageLaunchTarget = "preview"
-            if (fullLiveryService.previewGarageBuild(identity, snapshot)) root.showGallery = false
+            if (fullLiveryService.previewGarageBuild(identity, snapshot, root.garage.resolvedModelSource)) root.showGallery = false
         }
         function onStudioRequested(identity, snapshot, name) {
             root.garageLaunchTarget = "studio"
-            editorService.launchGarageInLiveryStudio(identity, snapshot, name, root.studioThemeContext())
+            editorService.launchGarageInLiveryStudio(identity, snapshot, name, root.studioThemeContext(), root.garage.resolvedModelSource)
         }
         function onStockPreviewRequested(identity) {
             root.garageLaunchTarget = "preview"
-            if (fullLiveryService.previewStockCar(identity)) root.showGallery = false
+            if (fullLiveryService.previewStockCar(identity, root.garage.resolvedModelSource)) root.showGallery = false
         }
         function onStockStudioRequested(identity) {
             root.garageLaunchTarget = "studio"
-            editorService.launchStockInLiveryStudio(identity, root.studioThemeContext())
+            editorService.launchStockInLiveryStudio(identity, root.studioThemeContext(), root.garage.resolvedModelSource)
         }
         function onArtworkRequested(identity, snapshot, path, kind, expected) {
             root.garageLaunchTarget = "studio"
-            editorService.launchGarageArtworkInLiveryStudio(identity, snapshot, path, kind, root.studioThemeContext(), expected)
+            editorService.launchGarageArtworkInLiveryStudio(identity, snapshot, path, kind, root.studioThemeContext(), expected, root.garage.resolvedModelSource)
         }
         function onProjectRequested(project) {
             root.garageLaunchTarget = "studio"
@@ -218,6 +220,10 @@ Item {
     }
     Connections {
         target: fullLiveryService
+        function onPackageStudioModelReady(path, source, digest) {
+            if (root.pageActive && root.libraryTab === 1 && path === fullLiveryService.browsedPackage)
+                editorService.launchPackageInLiveryStudio(path, root.studioThemeContext(), source, digest)
+        }
         function onInstallConfirmationReady() {
             if (root.pageActive && fullLiveryService.installConfirmationCurrent)
                 installConfirm.open()
@@ -1018,10 +1024,12 @@ Item {
         }
         onStudioRequested: {
             detailsPopup.close()
-            editorService.launchPackageInLiveryStudio(fullLiveryService.browsedPackage, root.studioThemeContext())
+            fullLiveryService.resolvePackageForStudio()
         }
         onInstallRequested: fullLiveryService.prepareInstallSelectedPackage()
     }
+
+    PackageModelSource { service: fullLiveryService; pageActive: root.pageActive }
 
     Popup {
         id: detailsPopup
@@ -1089,6 +1097,14 @@ Item {
                 id: moreActions
                 width: parent.width
                 spacing: Theme.px(4)
+                GhostButton {
+                    Layout.fillWidth: true
+                    visible: root.libraryTab === 1 && fullLiveryService.browsedPackage.length > 0
+                    enabled: !fullLiveryService.running
+                    text: "Review package model source"
+                    iconName: "folder"
+                    onClicked: { morePopup.close(); fullLiveryService.reviewPackageModel() }
+                }
                 GhostButton {
                     Layout.fillWidth: true
                     dense: true

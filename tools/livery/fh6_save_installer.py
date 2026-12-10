@@ -12,7 +12,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import stat
 import struct
 import uuid
@@ -543,6 +542,11 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def manifest_identity(manifest: dict) -> str:
+    # The validated inventory includes a digest for every package member.
+    return _sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+
+
 def _unique_path(root: Path, stem: str) -> Path:
     candidate = root / stem
     suffix = 2
@@ -552,10 +556,75 @@ def _unique_path(root: Path, stem: str) -> Path:
     return candidate
 
 
+def _publish_new_directory(source: Path, target: Path) -> None:
+    """Atomic no-replace commit. In particular, never replace an empty design directory."""
+    try:
+        if os.name == "nt":
+            os.rename(source, target)  # MoveFileExW without MOVEFILE_REPLACE_EXISTING
+            return
+        import ctypes
+        import sys
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
+        elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            result = libc.renamex_np(os.fsencode(source), os.fsencode(target), 4)  # RENAME_EXCL
+        else:
+            raise FullLiveryInstallError("This system cannot safely add a design without replacing an entry.")
+        if result:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(target))
+    except FileExistsError as exc:
+        raise FullLiveryConcurrentChangeError("A design appeared at the new destination. Nothing was replaced; retry installation.") from exc
+
+
+def _remove_own_files(folder, created_stat, hashes, *, original_files=None, quarantine=None):
+    """Do not recursively roll back another writer's replacement or additions."""
+    def same_directory():
+        return (not folder.is_symlink() and not folder.is_junction()
+                and os.path.samestat(created_stat, folder.stat(follow_symlinks=False)))
+
+    if not same_directory():
+        raise OSError("The install directory changed owners.")
+    entries = list(folder.iterdir())
+    altered = False
+    for path in entries:
+        if path.name not in hashes or path.is_symlink() or not path.is_file():
+            raise OSError("The install directory contains an unexpected entry.")
+        if original_files and not os.path.samestat(original_files[path.name], path.stat(follow_symlinks=False)):
+            raise OSError("Another writer replaced an installed file.")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != hashes[path.name]:
+                altered = True
+    if altered:
+        if quarantine is None or not same_directory():
+            raise OSError("An installed file changed after it was written.")
+        # Preserve unexpected bytes for recovery rather than deleting them. A
+        # cross-volume move must fail closed; never copy then remove a live tree.
+        _publish_new_directory(folder, quarantine)
+        return
+    for path in entries:
+        if not same_directory():
+            raise OSError("The install directory was replaced.")
+        path.unlink()
+    if same_directory():
+        folder.rmdir()
+
+
+def _verified_member(bundle, manifest, name):
+    record = next((r for r in manifest["files"] if r["path"] == name), None)
+    info = bundle.getinfo(name)
+    if record and record["size"] == info.file_size:
+        data = bundle.read(info)
+        if _sha256(data) == record["sha256"]:
+            return data
+    raise FullLiveryInstallError("The package changed after validation. Open it again before installing.")
+
+
 def _thumbnail_from_package(bundle: zipfile.ZipFile, manifest: dict[str, Any]) -> bytes:
     names = {str(item.get("path") or "") for item in manifest.get("files") or [] if isinstance(item, dict)}
     if "source/fh6/bigThumb.webp" in names:
-        data = bundle.read("source/fh6/bigThumb.webp")
+        data = _verified_member(bundle, manifest, "source/fh6/bigThumb.webp")
         with Image.open(io.BytesIO(data)) as image:
             if image.format != "WEBP" or image.size != (670, 376):
                 raise FullLiveryInstallError("The package FH6 thumbnail is invalid.")
@@ -568,7 +637,7 @@ def _thumbnail_from_package(bundle: zipfile.ZipFile, manifest: dict[str, Any]) -
     ]
     if not rendered:
         return b""
-    with Image.open(io.BytesIO(bundle.read(sorted(rendered)[0]))) as source:
+    with Image.open(io.BytesIO(_verified_member(bundle, manifest, sorted(rendered)[0]))) as source:
         image = source.convert("RGBA")
     image.thumbnail((670, 376), Image.Resampling.LANCZOS)
     canvas = Image.new("RGBA", (670, 376), (0, 0, 0, 0))
@@ -586,6 +655,7 @@ def install_full_livery_package(
     expected_model_code: str,
     destination: Path | str | None = None,
     expected_destination: dict[str, Any] | None = None,
+    reviewed_manifest: str | None = None,
     local_app_data: Path | None = None,
     now: datetime | None = None,
     cancel_event=None,
@@ -594,6 +664,8 @@ def install_full_livery_package(
     expected = validate_destination_snapshot(expected_destination) if expected_destination is not None else None
     package = Path(package_path).resolve()
     manifest = validate_full_livery_package(package)
+    if reviewed_manifest is not None and reviewed_manifest != manifest_identity(manifest):
+        raise FullLiveryInstallError("The package changed after preview. Open it again before installing.")
     sharing = manifest.get("sharing") or {}
     if sharing.get("exportable") is not True or sharing.get("preview_only") is True:
         raise FullLiveryInstallError("Only verified shareable full-livery packages can be installed.")
@@ -633,15 +705,17 @@ def install_full_livery_package(
             ) from exc
 
     with zipfile.ZipFile(package) as bundle:
-        raw_container = bundle.read("source/fh6/C_livery")
+        raw_container = _verified_member(bundle, manifest, "source/fh6/C_livery")
         source_payload = unwrap_forza_container_bytes(raw_container, package)
         try:
-            source_header = parse_fh6_header(bundle.read("source/fh6/header"))
+            source_header = parse_fh6_header(_verified_member(bundle, manifest, "source/fh6/header"))
         except KeyError as exc:
             raise FullLiveryInstallError(
                 "This package has no exact-car FH6 header and cannot be installed safely."
             ) from exc
         thumbnail = _thumbnail_from_package(bundle, manifest)
+        bundle.fp.seek(0)
+        package_hash = hashlib.file_digest(bundle.fp, "sha256").hexdigest()
     if _read_u32(source_payload, _CLIVERY_CAR_ID_OFFSET, "C_livery car identity") != car_id:
         raise FullLiveryInstallError("Package source does not target its declared FH6 car.")
     if source_header.car_id != car_id or source_header.type_value != placement_count:
@@ -698,7 +772,7 @@ def install_full_livery_package(
         "format": "kfps_fh6_full_livery_install_backup_v1",
         "created_utc": moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         "package_path": str(package),
-        "package_sha256": _sha256(package.read_bytes()),
+        "package_sha256": package_hash,
         "containers_root": str(root),
         "installed_folder_name": final_folder.name,
         "identity_evidence_folder": identity.creator.evidence.parent.name,
@@ -714,9 +788,11 @@ def install_full_livery_package(
     }
     _write_exclusive(backup / "install.json", (json.dumps(transaction, indent=2) + "\n").encode("utf-8"))
     committed = False
+    staging_stat = None
     try:
         revalidate_destination()
         staging.mkdir()
+        staging_stat = staging.stat(follow_symlinks=False)
         _write_exclusive(staging / "C_livery", container)
         _write_exclusive(staging / "header", header)
         if thumbnail:
@@ -728,7 +804,8 @@ def install_full_livery_package(
             )
         _check_cancelled(cancel_event)
         revalidate_destination()
-        os.replace(staging, final_folder)
+        original_files = {name: (staging / name).stat(follow_symlinks=False) for name in transaction["files"]}
+        _publish_new_directory(staging, final_folder)
         committed = True
         installed_payload = unwrap_forza_container(final_folder / "C_livery")
         installed_header_bytes = (final_folder / "header").read_bytes()
@@ -770,7 +847,8 @@ def install_full_livery_package(
     except BaseException as exc:
         if committed and final_folder.is_dir():
             try:
-                shutil.rmtree(final_folder)
+                _remove_own_files(final_folder, staging_stat, transaction["files"],
+                                  original_files=original_files, quarantine=backup / "failed-install")
             except OSError as rollback_exc:
                 raise FullLiveryInstallError(
                     f"KFPS could not remove a failed install at {final_folder}. "
@@ -783,8 +861,10 @@ def install_full_livery_package(
                 ) from exc
         raise
     finally:
-        if staging.is_dir():
+        if not committed and staging_stat is not None and staging.is_dir():
             try:
-                shutil.rmtree(staging)
-            except OSError:
-                pass
+                _remove_own_files(staging, staging_stat, transaction["files"])
+            except OSError as cleanup_exc:
+                raise FullLiveryInstallError(
+                    f"Staging changed during cleanup at {staging}. Check the recovery record at {backup}."
+                ) from cleanup_exc

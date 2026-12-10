@@ -317,12 +317,12 @@ class WorkspaceController(QObject):
                     self.service._finish_launch(ok, "workspace", message)
         timer.timeout.connect(ready);timer.start()
 
-    def prepare_studio(self, request, cancelled=None):
+    def prepare_studio(self, request, cancelled=None, *, model_source=None):
         """Called only by existing service/server worker threads, never the GUI."""
         diagnostic = operation()
         record(self.log, "handoff.studio", "started", op=diagnostic)
         try:
-            result = self._prepare_studio(request, cancelled, diagnostic)
+            result = self._prepare_studio(request, cancelled, diagnostic, **({"model_source": model_source} if model_source else {}))
         except Exception as exc:
             outcome = "timeout" if isinstance(exc, TimeoutError) else (
                 "cancelled" if self.closed or (cancelled is not None and cancelled.is_set()) else "failed")
@@ -331,7 +331,7 @@ class WorkspaceController(QObject):
         record(self.log, "handoff.studio", "ready", op=diagnostic)
         return result
 
-    def _prepare_studio(self, request, cancelled, diagnostic):
+    def _prepare_studio(self, request, cancelled, diagnostic, **source_options):
         if any(request.get(kind) is not None for kind in ("vinyl", "layout", "project")):
             self.studioExplicitOpen.emit()
         path = _studio_module_path(self.paths.app_root, "host_bridge.py")
@@ -347,11 +347,12 @@ class WorkspaceController(QObject):
         from studio_window import use_chrome
         if use_chrome(root):
             record(self.log, "handoff.studio", "fallback", op=diagnostic, mode="chrome")
-            return bridge.launch_from_host(root, request, open_window=True, cancelled=cancelled)
+            return bridge.launch_from_host(root, request, open_window=True, cancelled=cancelled, **source_options)
         if self.closed:
             raise RuntimeError("The workspace is closing.")
         result = bridge.launch_from_host(root, request, open_window=False, cancelled=cancelled,
-                                         native_owner=self._studio_native_owner, backend_ready=self._remember_studio_backend)
+                                         native_owner=self._studio_native_owner, backend_ready=self._remember_studio_backend,
+                                         **source_options)
         pending = {"result": result, "done": threading.Event(), "error": "", "cancelled": cancelled,
                    "diagnostic": diagnostic}
         self.studioPrepared.emit(pending)
