@@ -79,9 +79,11 @@ function editorHarness(scene=sceneHarness()) {
     diagnostics:{emit(){}},sceneState:()=>({device:scene.graphicsDevice,bytes:scene.resourceBytes()}),
     fetch:async()=>({ok:true,json:async()=>({version:1,quality:'sharp'})}),
     document:{hidden:false,addEventListener(){},createElement:tag=>tag==='canvas'?canvas():{}},
-    window:{addEventListener:(event,handler)=>listeners.set(event,handler),removeEventListener(){}},
+    window:{addEventListener:(event,handler)=>listeners.set(event,[...(listeners.get(event)||[]),handler]),removeEventListener(){}},
     projectStorage:null,confirmations:null,nativeDownloads:new Map(),surface:null,tools:null,
     inspection:null,recovery:null,queued:0,transform:null,drag:null,
+    pendingArtworkExport:null,currentVehicleParts:()=>({}),structuredClone,
+    sourceMonitor:{stop(){}},inactivePreviewTimer:null,
     sourceButtons:new Map(),placementButtons:new Map(),saved:'',
     sceneReady:Promise.resolve(),isSceneReady:()=>!scene.viewerDisposed,
     emptyProject:()=>({vinyls:[],placements:[]}),fingerprint:()=>'',sectionLabel:value=>value,
@@ -239,13 +241,15 @@ test('pagehide during the preference read cannot allocate or initialize after cl
   const unexpectedInitialization=Error('Editor initialization resumed after pagehide');
   context.createSurfaceEditor=()=>{initializations++;throw unexpectedInitialization;};
   vm.runInContext([
+    between(editorSource,'function retainParts(','function message('),
+    between(editorSource,'function cancelPendingArtworkExport(','async function exportArtworkFile('),
     between(editorSource,'async function initialize()','function componentSelectionChanged('),
     between(editorSource,"window.addEventListener('pagehide',","initialize().catch("),
   ].join('\n'),context);
   const boot=context.initialize().then(()=>null,error=>error);
-  await pending;
+  await Promise.race([pending,boot.then(error=>{throw error||Error('Startup skipped the preference read');})]);
   scene.viewerDisposed=true;
-  listeners.get('pagehide')();
+  for(const onHide of listeners.get('pagehide'))onHide();
   const cleanedWrites=writes.length;
   assert.deepEqual([context.atlas.width,context.atlas.height,context.sectionCanvas.width,context.sectionCanvas.height],[1,1,1,1]);
   const error=await boot;
