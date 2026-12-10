@@ -5,9 +5,11 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 import test_garage_service as fixtures
 from kfps_ui.garage_service import GarageService
+from kfps_ui.garage_index import GarageModelMissing
 
 
 CATALOGUE = [
@@ -106,12 +108,26 @@ class GarageCatalogueServiceTests(unittest.TestCase):
         self.assertEqual(4, s.browseTotal)
         self.assertEqual({"1", "2", "3", "catalogue:789"}, {r["instanceId"] for r in s.cars.rows})
         s.select("catalogue:789")
-        with patch.object(s, "_start_worker") as worker:
+        stock, fitted = [], []
+        s.stockPreviewRequested.connect(lambda car: stock.append(("preview", car)))
+        s.stockStudioRequested.connect(lambda car: stock.append(("studio", car)))
+        s.previewRequested.connect(lambda *args: fitted.append(args))
+        s.studioRequested.connect(lambda *args: fitted.append(args))
+        asset = SimpleNamespace(car_id=789, model_code="ALP_Roadster")
+        with patch.object(s, "_start_worker", side_effect=lambda work, kind: work()), \
+                patch("kfps_ui.garage_service.resolve_body_vehicle",
+                      side_effect=[GarageModelMissing("No exact model"), asset, asset]) as resolve:
+            s.openPreview()
+            self.assertTrue(s.modelMissing)
+            self.assertEqual([], stock)
             s.openPreview()
             s.openStudio()
             s.pinComparison()
             self.assertIsNone(s._compare)
-            worker.assert_not_called()
+            self.assertEqual(3, resolve.call_count)
+            self.assertEqual([("preview", {"car_id": 789, "model_code": "ALP_Roadster"}),
+                              ("studio", {"car_id": 789, "model_code": "ALP_Roadster"})], stock)
+            self.assertEqual([], fitted)
         self.assertEqual("Not owned", s.details["ownership"])
         s.select("2")
         self.assertTrue(s.details["owned"])
