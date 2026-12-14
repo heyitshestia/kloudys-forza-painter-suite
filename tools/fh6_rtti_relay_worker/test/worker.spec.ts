@@ -1,5 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import { normalizeProfile } from "../src/registry";
 import { createAdminSignatureForTesting } from "../src/admin_auth";
 import { dispatchPendingGithubSync } from "../src/github_sync";
 
@@ -58,6 +59,9 @@ async function createAndEnroll(name = "Trusted Helper") {
 
 beforeEach(async () => {
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM community_calibrations"),
+    env.DB.prepare("DELETE FROM build_profile_bindings"),
+    env.DB.prepare("DELETE FROM build_lease_events"),
     env.DB.prepare("DELETE FROM github_sync_outbox"),
     env.DB.prepare("DELETE FROM submissions"),
     env.DB.prepare("DELETE FROM profiles"),
@@ -69,6 +73,56 @@ beforeEach(async () => {
 });
 
 describe("FH6 RTTI relay", () => {
+  it("deduplicates public six-step uploads atomically without enrolling or publishing globally", async () => {
+    const profile = await normalizeProfile(validProfile(), true);
+    const build = { game: "fh6", game_build: profile.game_build, module_size: profile.module_size,
+      storefront: "xbox", arch: "x64", calibration_schema: "six_step_template_calibration_v1", exe_sha256: "e".repeat(64) };
+    const post = async (action: string, token: string, fields = {}) => {
+      const result = await SELF.fetch("https://rtti.test/v1/builds/community/"+action, {
+        method:"POST", body:JSON.stringify({protocol:1, build, token, ...fields}),
+      });
+      expect(result.status).toBe(200);
+      return (await result.json() as {state:string}).state;
+    };
+    const tokens = ["a".repeat(64), "b".repeat(64)];
+    const grants = await Promise.all(tokens.map(t=>post("acquire",t)));
+    const owner = tokens[grants.indexOf("leased")];
+    expect([...grants].sort()).toEqual(["leased","waiting"]);
+    const replies = await Promise.all([0,1].map(()=>post("submit",owner,{profile})));
+    expect(replies.sort()).toEqual(["duplicate","shared"]);
+    expect(await post("submit",tokens[grants.indexOf("waiting")],{profile})).toBe("duplicate");
+    expect(await env.DB.prepare("SELECT count(*) AS n FROM community_calibrations").first("n")).toBe(1);
+    expect(await env.DB.prepare("SELECT count(*) AS n FROM profiles").first("n")).toBe(0);
+  });
+
+  it("serializes exact-build lease acquisition and hands approval back to the public registry", async () => {
+    const helper = await createAndEnroll();
+    const profile = validProfile();
+    const build = { game: "fh6", game_build: String(profile.game_build), module_size: Number(profile.module_size),
+      storefront: "steam", arch: "x64", calibration_schema: "six_step_template_calibration_v1", exe_sha256: "a".repeat(64) };
+    const headers = { Authorization: `Bearer ${helper.credential}`, "Content-Type": "application/json" };
+    const post = (path: string, fields: Record<string, unknown>) => SELF.fetch(`https://rtti.test/v1/${path}`, {
+      method: "POST", headers, body: JSON.stringify({ protocol: 1, device_id: helper.deviceId, ...fields }),
+    });
+    const grants = await Promise.all([0, 1].map(() => post("builds/acquire", { build, request_id: crypto.randomUUID() })));
+    expect(grants.map(r => r.status)).toEqual([200, 200]);
+    const outcomes = await Promise.all(grants.map(r => r.json() as Promise<{ state: string; lease_id?: string }>));
+    expect(outcomes.map(r => r.state).sort()).toEqual(["leased", "waiting"]);
+    const lease_id = outcomes.find(r => r.state === "leased")!.lease_id;
+    expect((await post("submit", { profile })).status).toBe(409);
+    const published = await post("submit", { profile, lease_id, build });
+    expect(published.status).toBe(200);
+    expect((await post("submit", { profile, lease_id, build })).status).toBe(200);
+    const query = new URLSearchParams({ ...build, module_size: String(build.module_size) });
+    const approved = await SELF.fetch("https://rtti.test/v1/builds/status?" + query);
+    expect(await approved.json()).toEqual({ protocol: 1, build, state: "approved", profile_id: "fh6-4cc182a67116f120ea47",
+      profile_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    query.set("storefront", "xbox");
+    const unknown = await SELF.fetch("https://rtti.test/v1/builds/status?" + query);
+    expect(await unknown.json()).toMatchObject({ state: "unknown" });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM submissions").first("n")).toBe(1);
+  });
+
   it("exposes health and an empty privacy-safe registry", async () => {
     expect(await (await SELF.fetch("https://rtti.test/v1/health")).json()).toEqual({
       service: "kfps-fh6-rtti-registry", protocol: 1, status: "ok",

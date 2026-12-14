@@ -1,33 +1,100 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from queue import Empty
+from threading import Event
+from time import monotonic
+from uuid import uuid4
 
 import psutil
 from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTimer, Signal, Slot
 
 from game_adapters import LiveGameDetectionError, detect_single_running_game
+from fh6_rtti_registry import EXPECTED_CALIBRATION_COUNTS, PROFILE_PIN_ENV
 from live_memory_locator.fh6_recovery import (
     FORCE_LOCAL_RECOVERY_ENV,
     force_local_recovery_requested,
 )
 
 from .app_paths import AppPaths
+from .fh6_build_preflight import ApprovalClient, ApprovalIssue, BuildSourceUnavailable, running_build
 from .json_service import JsonService
 from .log_service import LogService
 from .lifecycle import discard_queued_events
+from tools.fh6_rtti_calibrator.fh6_build_identity import file_handle_stamp
+from .fh6_calibration import Calibration
+from . import fh6_admin
+
+
+class _ChangedRequest(Exception):
+    pass
+
+
+def _birth(pid):
+    value = psutil.Process(pid).create_time()
+    if not value > 0:
+        raise ValueError("Missing process incarnation")
+    return value
+
+
+def _input_stamp(path):
+    if path:
+        resolved = Path(path).resolve(strict=True)
+        with resolved.open("rb") as stream:
+            return resolved, file_handle_stamp(stream)
+    return None
+
+
+@dataclass(frozen=True)
+class _Pending:
+    target: object
+    birth: float
+    args: tuple
+    status: str
+    source: str
+    source_stamp: tuple | None
+
+    def verify(self):
+        if _birth(self.target.pid) != self.birth or _input_stamp(self.source) != self.source_stamp:
+            raise _ChangedRequest
 
 
 class TransferService(QObject):
     changed = Signal()
 
-    def __init__(self, paths: AppPaths, log: LogService, jsons: JsonService, parent=None):
+    def __init__(self, paths: AppPaths | None, log: LogService, jsons: JsonService | None, parent=None,
+                 *, calibration_only=False):
         super().__init__(parent)
+        self._calibration_only = calibration_only
         self._closed = False
+        self._trace_id = ""
+        self._trace_build = None
+        self._trace_start = 0.0
+        self.last_calibration_issue = ("cancelled", 0)
         self.paths = paths
         self.log = log
         self.jsons = jsons
         self._running = False
+        self._approval = None if calibration_only else ApprovalClient(paths.runtime_root)
+        self._checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fh6-status")
+        self._check = None
+        self._cancel_check = None
+        self._gate = ""
+        self._gate_detail = ""
+        self._build = None
+        self._saw_lease = False
+        self._guide = self._confirm = None
+        self._community_job = False
+        self._wizard = False
+        self._step = 0
+        self._results = None
+        self._pending_transfer = None
+        self._gate_timer = QTimer(self)
+        self._gate_timer.setSingleShot(True)
+        self._gate_timer.timeout.connect(self._tick_gate)
         self._status = "Ready"
         self._last_output = ""
         self._buffer = b""
@@ -57,7 +124,42 @@ class TransferService(QObject):
 
     @Property(bool, notify=changed)
     def running(self):
-        return self._running
+        return self._running or bool(self._gate)
+
+    @Property(str, notify=changed)
+    def preflightState(self):
+        return self._gate
+
+    @Property(str, notify=changed)
+    def preflightDetail(self):
+        return self._gate_detail
+
+    @Property(bool, notify=changed)
+    def calibrationOpen(self):
+        return self._wizard
+
+    @Property("QVariantList", constant=True)
+    def calibrationCounts(self):
+        return list(EXPECTED_CALIBRATION_COUNTS)
+
+    @Property(int, notify=changed)
+    def calibrationStep(self):
+        return self._step
+
+    @Property(bool, notify=changed)
+    def calibrationRetry(self):
+        return bool(self._gate == "step" and self._guide and self._guide.retrying)
+
+    @Property(bool, notify=changed)
+    def calibrationResultsReady(self):
+        return self._results is not None
+
+    @Slot()
+    def openCalibrationResults(self):
+        if self._results and self._results.is_dir():
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._results)))
 
     @Property(str, notify=changed)
     def status(self):
@@ -73,6 +175,8 @@ class TransferService(QObject):
 
     @Slot(str, int, bool)
     def importJson(self, path, layers, clear_unused):
+        if self._closed or self.running or self._calibration_only:
+            return
         if not path or not Path(path).is_file():
             self.log.append("Select a JSON before importing.", "warning")
             return
@@ -96,10 +200,12 @@ class TransferService(QObject):
         ]
         if clear_unused:
             args.append("--clear-unused")
-        self._start(args, f"Importing JSON into {adapter.short_label}")
+        self._request_transfer(target, args, f"Importing JSON into {adapter.short_label}")
 
     @Slot(int)
     def exportJson(self, layers):
+        if self._closed or self.running or self._calibration_only:
+            return
         target = self._detect_live_target()
         if target is None:
             return
@@ -107,7 +213,8 @@ class TransferService(QObject):
         if not adapter.supports("live_export"):
             self.log.append(f"{adapter.short_label} online export is not supported.", "warning")
             return
-        self._start(
+        self._request_transfer(
+            target,
             [
                 "export",
                 "--game",
@@ -120,7 +227,424 @@ class TransferService(QObject):
             f"Exporting current {adapter.short_label} group",
         )
 
+    def _trace(self, stage, outcome, step=None, *, store="unknown"):
+        if not self._trace_id:
+            return
+        now = monotonic()
+        build = self._trace_build
+        try:
+            self.log.calibration_event(stage, outcome, attempt=self._trace_id,
+                                       store=build.storefront if build else store,
+                                       version=build.game_build if build else "unknown",
+                                       step=self._step if step is None else step,
+                                       elapsed_ms=round((now - self._trace_start) * 1000))
+        except Exception:
+            pass  # Diagnostics must not interrupt a transfer or leave a reservation behind.
+        self._trace_start = now
+
+    def _request_transfer(self, target, args, status):
+        self._trace_id = ""
+        if target.adapter.key != "fh6":
+            self._start(args, status)
+            return
+        self._trace_id = uuid4().hex[:8]
+        self._trace_build = None
+        self._trace_start = monotonic()
+        self._trace(args[0], "started")
+        self._live_log_lines.clear()
+        self._pending_live_lines.clear()
+        source = args[args.index("--json") + 1] if "--json" in args else ""
+        try:
+            self._pending_transfer = _Pending(target, _birth(target.pid), tuple(args), status,
+                                              source, _input_stamp(source))
+        except (ValueError, OSError, psutil.Error):
+            self._trace("identity", "failed")
+            self._end_gate("Live transfer blocked", "Cannot identify the selected process or input. Start a new transfer.")
+            return
+        self._gate = "checking"
+        self._status = "Checking FH6 build"
+        self._cancel_check = Event()
+        self._submit_check()
+        self._gate_message("Checking the running FH6 build against the shared registry.")
+
+    def _gate_message(self, message):
+        self._gate_detail = message
+        self._set_live_log([message])
+
+    def _submit_check(self):
+        self._trace_start = monotonic()
+        self._check = self._checks.submit(self._lookup, self._pending_transfer, self._build, self._cancel_check)
+        self._gate_timer.start(100)
+
+    def _lookup(self, pending, expected_build, cancelled):
+        pending.verify()
+        build = running_build(pending.target, cancelled)
+        if expected_build is not None and build != expected_build:
+            raise _ChangedRequest
+        if cancelled.is_set():
+            raise ValueError("Cancelled")
+        try:
+            state = self._approval.check(build)
+        except ApprovalIssue as exc:
+            return build, exc.state, ""
+        except Exception:
+            return build, "cached_offline" if self._approval.has_exact_cache(build) else "unavailable", ""
+        if state in ("approved", "community", "last_known", "unknown", "in_progress"):
+            if cancelled.is_set() or running_build(pending.target, cancelled) != build:
+                raise _ChangedRequest
+            pending.verify()
+        return build, state, self._approval.pin
+
+    def _tick_gate(self):
+        if self._closed or not self._gate:
+            return
+        if self._check is None:
+            if self._gate == "waiting":
+                self._submit_check()
+            return
+        if self._guide is not None:
+            self._tick_calibration()
+            return
+        if not self._check.done():
+            self._gate_timer.start(100)
+            return
+        future, self._check = self._check, None
+        self._gate_timer.stop()
+        if self._gate == "admin_running":
+            self._finish_admin(future)
+            return
+        try:
+            self._build, state, pin = future.result()
+        except (_ChangedRequest, psutil.NoSuchProcess, FileNotFoundError):
+            self._trace("identity", "changed")
+            self._end_gate("Request changed", "The selected game or input changed. Start a new transfer.")
+            return
+        except BuildSourceUnavailable as exc:
+            self._trace("identity", exc.reason, store=exc.store)
+            self._end_gate("FH6 source unavailable", str(exc))
+            return
+        except Exception:
+            state = "unavailable"
+
+        self._trace_build = self._build
+        self._trace("lookup", state)
+        if (state in ("approved", "community", "last_known") and pin) or (state == "unknown" and self._gate == "handoff_check"):
+            pending = self._pending_transfer
+            if not self._request_unchanged():
+                return
+            if state == "unknown":
+                self._begin_calibration()
+                return
+            if self._gate in ("handoff_check", "admin_recheck"):
+                admin_return = self._gate == "admin_recheck"
+                self._gate = "resume_choice"
+                self._status = "Calibration available" if admin_return else "Calibration not started"
+                self._gate_message("An exact transfer profile is available. Resume the original transfer or cancel.")
+                return
+            self._reset_gate()
+            self._community_job = state == "community"
+            status = pending.status
+            if state == "last_known":
+                status += " (relay unavailable; recent exact cached approval)"
+            if state == "community":
+                status += " (checking community calibration)"
+            args = list(pending.args)
+            if pending.source:
+                args[args.index("--json") + 1] = str(pending.source_stamp[0])
+            self._start(args, status, pin=pin)
+            return
+        if state in ("ambiguous", "unavailable", "cached_offline", "denied", "invalid", "mismatch"):
+            self._wizard = False
+            self._gate = "retry"
+            self._status = "FH6 approval unavailable"
+            detail = {"ambiguous": "The registry has conflicting approvals.",
+                      "denied": "The relay denied the request. Cached approval is not usable.",
+                      "invalid": "The relay returned invalid approval data. No profile was accepted.",
+                      "mismatch": "The returned build or profile revision did not match. No profile was accepted.",
+                      "cached_offline": "An exact accepted profile is cached. Current approval could not be verified.",
+                      "unavailable": "Could not verify the exact build and its current approval."}[state]
+            self._gate_message(detail + " Retry to recheck this transfer, or cancel.")
+        elif state == "in_progress" or (self._gate == "waiting" and not self._saw_lease):
+            new_holder = state == "in_progress" and not self._saw_lease
+            self._saw_lease |= state == "in_progress"
+            if self._gate != "waiting" or new_holder:
+                self._enter_wait(held=self._saw_lease)
+            else:
+                self._gate_timer.start(30000)
+        else:
+            self._saw_lease = False
+            self._gate = "missing"
+            self._status = "Calibration needed"
+            store = "Steam" if self._build.storefront == "steam" else "Xbox PC"
+            self._gate_message(f"Run a six-step calibration for FH6 {self._build.game_build} ({store})? "
+                               "KFPS shares the result automatically, not your artwork. "
+                               "If administrator access is required, Windows may show a UAC prompt.")
+
+    def _request_unchanged(self):
+        pending = self._pending_transfer
+        try:
+            pending.verify()
+            if pending.source and Path(self.jsons.selectedPath).resolve(strict=True) != pending.source_stamp[0]:
+                raise _ChangedRequest
+        except (_ChangedRequest, ValueError, TypeError, OSError, psutil.Error):
+            self._end_gate("Request changed", "The selected game or input changed. Start a new transfer.")
+            return False
+        return True
+
+    @Slot()
+    def calibrationHandoff(self):
+        if self._gate != "missing" or self._calibration_only:
+            return
+        self._gate = "handoff_check"
+        self._status = "Checking calibration availability"
+        self._submit_check()
+        self._gate_message("Checking whether someone else has already calibrated this version.")
+
+    @Slot()
+    def requestAdminCalibration(self):
+        if self._gate != "admin_required" or self._calibration_only or not self._request_unchanged():
+            return
+        self._wizard = False
+        self._trace("helper", "started")
+        self._gate = "admin_running"
+        self._status = "Waiting for the calibrator"
+        self._check = self._checks.submit(fh6_admin.launch_calibrator, self._pending_transfer,
+                                         self._build, self._cancel_check)
+        self._gate_timer.start(100)
+        self._gate_message("Check the Windows UAC prompt, then follow the separate calibration window.")
+
+    def _finish_admin(self, future):
+        try:
+            state = future.result()
+        except Exception:
+            state = "launch_failed"
+        if isinstance(state, tuple):
+            reason, step = state
+            self._trace("helper", reason, step)
+            detail = {
+                "access_denied": "Windows still denied access. Use Game saves instead.",
+                "changed": "The original game or artwork changed. Start a new transfer.",
+                "upload_failed": "Could not confirm the upload. Check again before repeating the calibration.",
+                "cancelled": "Calibration cancelled. No transfer started.",
+            }.get(reason, "Calibration stopped. No transfer started. You can include details in Report a Problem.")
+            self._end_gate("Calibration stopped", detail)
+            return
+        self._trace("helper", state)
+        if state == "published":
+            if not self._request_unchanged():
+                return
+            self._gate = "admin_recheck"
+            self._status = "Checking calibration"
+            self._gate_message("Verifying the result for the original game and build.")
+            self._submit_check()
+        elif state == "waiting":
+            self._saw_lease = True
+            self._enter_wait(held=True)
+        else:
+            reason = {"cancelled": "Calibration cancelled. No transfer started.",
+                      "access_denied": "Windows still denied access. Use Game saves instead.",
+                      "changed": "The original game or artwork changed. Start a new transfer."}
+            self._end_gate("Calibration stopped", reason.get(state,
+                           "Could not open the administrator calibrator. Use Game saves instead."))
+
+    def startStandaloneCalibration(self, pending, build):
+        if not self._calibration_only or self.running or self._closed:
+            raise RuntimeError("Not a standalone calibration window")
+        self._pending_transfer = pending
+        self._build = build
+        self._cancel_check = Event()
+        self._begin_calibration()
+
+    @Slot()
+    def restartCalibration(self):
+        if not self._wizard or self._gate not in ("step", "calibration_failed"):
+            return
+        self._trace("wizard", "restart")
+        self._cancel_check.set()
+        self._cancel_check = Event()
+        self._guide = self._confirm = self._check = None
+        self._step = 0
+        self._results = None
+        self._live_log_lines.clear()
+        if self._calibration_only:
+            self._begin_calibration()
+        else:
+            self._gate = "missing"
+            self.calibrationHandoff()
+
+    @Slot()
+    def closeCalibration(self):
+        if not self._wizard:
+            return
+        if self._gate == "resume_choice":
+            self._wizard = False
+            self.changed.emit()
+        else:
+            self.cancelPreflight()
+
+    def _begin_calibration(self):
+        self.last_calibration_issue = ("cancelled", 0)
+        self._trace("wizard", "started", 0)
+        self._wizard = True
+        self._live_log_lines.clear()
+        self._gate = "preparing"
+        self._status = "Checking FH6 and publication access..."
+        results = None if self._calibration_only else self.paths.runtime_root / "fh6-rtti" / "calibration-results"
+        self._guide = Calibration(self._pending_transfer, self._build, self._cancel_check, results)
+        self._check = self._checks.submit(self._guide.run)
+        self._gate_timer.start(100)
+        self._gate_message("Checking FH6 and publication access...")
+
+    def _tick_calibration(self):
+        if not self._check.done():
+            try:
+                step, count, self._confirm, retrying = self._guide.steps.get_nowait()
+            except Empty:
+                pass
+            else:
+                if step:
+                    if self._step:
+                        self._trace("check", "unverified" if retrying else "accepted")
+                    self.last_calibration_issue = ("unverified" if retrying else "cancelled", step)
+                    self._gate = "step"
+                    self._step = step
+                    self._status = "This step was not accepted" if retrying else f"Step {step} of 6"
+                    if retrying:
+                        detail = ("Use one flat, ungrouped test template and retry." if step == 1
+                                  else "Retry on the same template. If you switched templates, select Start over.")
+                    elif step == 1:
+                        detail = "FH6 detected. The calibrator is ready."
+                    else:
+                        detail = f"Step {step - 1} accepted. The next check requires {count} layers."
+                    self._gate_message(detail)
+                else:
+                    self._trace("check", "accepted")
+                    self._gate = "uploading"
+                    self._status = "Sharing calibration"
+                    self._gate_message("Sharing the verified six-step result. No artwork is uploaded.")
+            self._gate_timer.start(100)
+            return
+        try:
+            state = self._check.result()
+        except Exception:
+            state = "incomplete"
+        self._trace("wizard", state)
+        self.last_calibration_issue = (state, self._step)
+        self._results = self._guide.results
+        self._guide = self._check = self._confirm = None
+        if state == "access_denied":
+            self.log.append(f"FH6 calibration: Windows access denied at step {self._step}.", "warning")
+            if not self._calibration_only and not fh6_admin.is_admin():
+                self._gate = "admin_required"
+                self._status = "Administrator access required"
+                self._gate_message("Windows denied access to FH6. Only the calibrator will request administrator access. "
+                                   "Windows may show a User Account Control (UAC) prompt.")
+            else:
+                self._gate = "calibration_failed"
+                self._status = "Windows denied access to FH6"
+                self._gate_message("Administrator access did not resolve this. Close the calibrator and use Game saves.")
+        elif state == "waiting":
+            self._wizard = False
+            self._saw_lease = True
+            self._enter_wait(held=True)
+        elif state in ("shared", "duplicate", "already_published"):
+            self._gate = "resume_choice"
+            self._status = "Calibration available"
+            reason = {"shared": "Calibration shared.", "duplicate": "The same result was already shared.",
+                      "already_published": "Someone finished calibration first."}[state]
+            self._gate_message(reason + " Return to your original vinyl group before resuming the transfer.")
+        else:
+            detail = {
+                "setup_failed": "Could not identify the running FH6 game. Check that the game is still open.",
+                "changed": "The game or input changed. Start a new transfer.",
+                "incomplete": "Could not verify all six steps. Check your test template and try again.",
+                "unavailable": "Could not reach the calibration service. Try again or use Game saves.",
+                "busy": "The calibration service is busy. Try again later.",
+                "invalid": "The calibration result could not be verified.",
+                "upload_failed": "Could not confirm the upload. Check again before repeating the calibration.",
+                "conflict": "This reservation ended or the results differ. Nothing was overwritten.",
+            }.get(state, "Calibration stopped.")
+            self.log.append(f"FH6 calibration: {state} at step {self._step}.", "warning")
+            if state == "changed":
+                self._end_gate("Calibration stopped", detail + " No transfer started.")
+            else:
+                self._gate = "calibration_failed"
+                self._status = "Calibration stopped"
+                self._gate_message(detail + " No transfer started.")
+
+    @Slot()
+    def confirmCalibrationStep(self):
+        if self._gate != "step" or not self._confirm or not self._request_unchanged():
+            return
+        self._trace("check", "started")
+        self.last_calibration_issue = ("cancelled", self._step)
+        self._gate = "validating"
+        count = EXPECTED_CALIBRATION_COUNTS[self._step - 1]
+        self._status = (f"Finding the {count}-layer template..." if self._step == 1
+                        else f"Checking the same template for {count} layers...")
+        self._confirm.set()
+        self._confirm = None
+        self._gate_message(self._status)
+
+    @Slot()
+    def waitForApproval(self):
+        if self._gate == "missing":
+            self._enter_wait(held=False)
+
+    def _enter_wait(self, *, held):
+        self._wizard = False
+        self._gate = "waiting"
+        self._status = "Calibration in progress" if held else "Waiting for calibration"
+        self._gate_timer.start(30000)
+        reason = "Someone else is calibrating this version." if held else "Waiting for someone to calibrate this build."
+        self._gate_message(reason + " Keep your vinyl group open. KFPS will check again and resume automatically.")
+
+    @Slot()
+    def retryPreflight(self):
+        if self._gate not in ("retry", "resume_choice"):
+            return
+        self._wizard = False
+        self._gate = "checking"
+        self._status = "Rechecking FH6 build"
+        self._submit_check()
+        self._gate_message("Rechecking the original game, input and build approval.")
+
+    def _reset_gate(self):
+        self._gate_timer.stop()
+        if self._cancel_check:
+            self._cancel_check.set()
+            self._cancel_check = None
+        if self._check is not None:
+            self._check.cancel()
+        self._wizard = False
+        self._results = None
+        self._step = 0
+        self._guide = self._confirm = None
+        self._check = self._build = self._pending_transfer = None
+        self._gate_detail = ""
+        self._saw_lease = False
+        self._gate = ""
+
+    def _end_gate(self, status, message):
+        self._reset_gate()
+        self._status = status
+        self._gate_message(message)
+        self.log.append(message)
+
+    @Slot()
+    def cancelPreflight(self):
+        if self._gate:
+            self._trace("request", "cancelled")
+            self._end_gate("Cancelled", "Cancelled. No live transfer started.")
+
+    @Slot()
+    def declineCalibration(self):
+        if self._gate == "missing":
+            self._trace("request", "declined")
+            self._end_gate("Calibration declined", "No calibration started. You can still import or export using Game saves.")
+
     def _detect_live_target(self):
+        self._gate_detail = ""
         try:
             return detect_single_running_game()
         except LiveGameDetectionError as exc:
@@ -132,13 +656,17 @@ class TransferService(QObject):
             self.log.append(message, "warning")
             return None
 
-    def _start(self, args, status):
-        if self._closed:
+    def _start(self, args, status, *, pin=None):
+        if self._closed or self._calibration_only:
             return
         if self._running:
             self.log.append("A transfer job is already running.")
             return
+        if self._game_argument(args) == "fh6" and not pin:
+            self._end_gate("Live transfer blocked", "An exact transfer profile is required.")
+            return
         bridge = self.paths.ui_root / "bridges" / "transfer_bridge.py"
+        self._gate_detail = ""
         self._open_full_transfer_log()
         self._running = True
         self._last_output = ""
@@ -152,13 +680,17 @@ class TransferService(QObject):
         if self._full_log_path:
             self.log.append(f"Full import/export log: {self._full_log_path}")
 
-        env, forced_recovery_test = self._build_process_environment(args)
+        env, forced_recovery_test = self._build_process_environment(args, pinned=bool(pin))
+        env.remove(PROFILE_PIN_ENV)
+        if pin:
+            env.insert(PROFILE_PIN_ENV, pin)
         if forced_recovery_test:
             message = "Forcing one FH6 local compatibility recovery test."
             self.log.append(message)
             self._set_live_log([message])
         self._process.setProcessEnvironment(env)
         self._process.setWorkingDirectory(str(self.paths.app_root))
+        self._trace("transfer", "started")
         self._process.start(self.paths.python_executable, ["-u", str(bridge), *args])
         self._startup_timer.start()
 
@@ -170,12 +702,16 @@ class TransferService(QObject):
         except (AttributeError, IndexError, ValueError):
             return ""
 
-    def _build_process_environment(self, args):
+    def _build_process_environment(self, args, *, pinned=False):
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUTF8", "1")
         env.insert("KFPS_APP_ROOT", str(self.paths.app_root))
+        if self._game_argument(args) == "fh6":
+            # This job's exact profile was just revalidated. A second registry
+            # refresh in the child could reorder it before the unchanged locator.
+            env.insert("KFPS_DISABLE_RTTI_UPDATE", "1")
         force_this_transfer = (
-            self._force_fh6_recovery_pending and self._game_argument(args) == "fh6"
+            not pinned and self._force_fh6_recovery_pending and self._game_argument(args) == "fh6"
         )
         if force_this_transfer:
             env.insert(FORCE_LOCAL_RECOVERY_ENV, "1")
@@ -202,6 +738,7 @@ class TransferService(QObject):
     def _fail_start(self, message):
         self._startup_timer.stop()
         self._running = False
+        self._community_job = False
         self._status = "Failed to start"
         self._close_full_transfer_log()
         self._live_timer.stop()
@@ -321,6 +858,13 @@ class TransferService(QObject):
                 if line.strip():
                     self._handle_line(line.rstrip("\r"))
             self._buffer = b""
+        self._trace("transfer", "complete" if code == 0 and _status == QProcess.NormalExit else "failed")
+        if self._community_job:
+            self._community_job = False
+            try:
+                self._approval.finish_candidate(code == 0 and _status == QProcess.NormalExit)
+            except OSError:
+                self.log.append("Could not update the local calibration cache.", "warning")
         final_line = "Transfer finished." if code == 0 else f"Transfer failed with exit code {code}."
         self._queue_live_log([final_line])
         self._flush_live_log()
@@ -334,6 +878,9 @@ class TransferService(QObject):
 
     @Slot()
     def forceStop(self):
+        if self._gate:
+            self.cancelPreflight()
+            return
         if not self._running:
             return
         try:
@@ -350,6 +897,9 @@ class TransferService(QObject):
         if self._closed:
             return
         self._closed = True
+        self._reset_gate()
+        self.changed.emit()
+        self._checks.shutdown(wait=False, cancel_futures=True)
         self._startup_timer.stop()
         self._live_timer.stop()
         self._pending_live_lines.clear()

@@ -4,17 +4,26 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from ctypes import wintypes
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from fh6_rtti_registry import EXPECTED_CALIBRATION_COUNTS, RegistryError, normalize_profile
+if __package__:
+    from .fh6_build_identity import Build, FileIdentityReader, SCHEMA
+    from .fh6_helper_location import enrollment_marker, standard_state_path
+else:
+    from fh6_build_identity import Build, FileIdentityReader, SCHEMA
+    from fh6_helper_location import enrollment_marker, standard_state_path
 
 
 DEFAULT_RELAY_URL = "https://kfps-fh6-rtti-registry.hestia-cummings.workers.dev"
@@ -24,6 +33,10 @@ MAX_RESPONSE_BYTES = 64 * 1024
 
 class RelayError(RuntimeError):
     pass
+
+
+class SharedHandoffUnavailable(RelayError):
+    """Only fixed, user-displayable handoff reasons belong in this exception."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -185,6 +198,9 @@ class RelayStateStore:
     def load(self) -> dict[str, Any]:
         if not self.path.is_file():
             return {"schema": "kfps.rtti.relay-state.v1", "device_secret": secrets.token_hex(32)}
+        return self.load_existing()
+
+    def load_existing(self) -> dict[str, Any]:
         try:
             raw = self.protector.unprotect(self.path.read_bytes())
             value = json.loads(raw.decode("utf-8"))
@@ -342,6 +358,25 @@ def ensure_enrolled(
     return {"endpoint": endpoint, "device_id": device_id, "credential": credential, "helper_id": helper_id}
 
 
+def existing_enrolled_session(relay_url, enrollment_file):
+    if relay_url != DEFAULT_RELAY_URL or enrollment_file is not None:
+        raise SharedHandoffUnavailable("Shared-build handoff uses only existing enrollment at the standard relay.")
+    path, marker = standard_state_path(), enrollment_marker()
+    if marker == "missing":
+        raise SharedHandoffUnavailable("No existing enrollment found. Wait for an enrolled contributor or cancel.")
+    if path is None or marker != "present":
+        raise SharedHandoffUnavailable("The standard protected helper enrollment could not be verified.")
+    try:
+        state = RelayStateStore(root=path.parent).load_existing()
+    except RelayError:
+        raise SharedHandoffUnavailable("The existing helper enrollment is unreadable for this Windows account.") from None
+    if (state.get("endpoint") != DEFAULT_RELAY_URL or not isinstance(state.get("credential"), str)
+            or not state["credential"] or not state.get("helper_id")):
+        raise SharedHandoffUnavailable("No existing enrollment for the standard relay. Wait or cancel in KFPS.")
+    return {"endpoint": DEFAULT_RELAY_URL, "device_id": device_id_from_state(state),
+            "credential": state["credential"], "helper_id": state["helper_id"]}
+
+
 def relay_publish_readiness(
     *,
     relay_url: str = DEFAULT_RELAY_URL,
@@ -364,6 +399,87 @@ def relay_publish_readiness(
     return True, "Cloudflare relay connected; this trusted helper is enrolled"
 
 
+class BuildLease:
+    """Held only inside the separately issued, user-run helper; never in KFPS."""
+    def __init__(self, build: Build, *, requester=_request_json):
+        self.build = asdict(build)
+        self.reader = FileIdentityReader()
+        self.verified = False
+        self.requester = requester
+        self.session = None
+        self.lease_id = ""
+
+    def verify_file(self, path, reported_size):
+        self.verified = False
+        if not path or not Path(path).is_absolute() or reported_size != self.build["module_size"]:
+            raise RelayError("The selected module does not match the reservation.")
+        if asdict(self.reader.read(path, SCHEMA)) != self.build:
+            raise RelayError("The selected executable does not match the reserved build.")
+        self.verified = True
+
+    def acquire(self, relay_url, enrollment_file):
+        if not self.verified:
+            raise RelayError("Build identity not independently verified.")
+        if self.session is None:
+            self.require_enrollment(relay_url, enrollment_file)
+        self._operation("acquire")
+
+    def require_enrollment(self, relay_url, enrollment_file):
+        self.session = existing_enrolled_session(relay_url, enrollment_file)
+
+    def request(self, path, body):
+        # A lost reply may follow a committed operation. The same request ID
+        # (or identical leased submit body) is the only safe retry.
+        for attempt in range(2):
+            try:
+                return self.requester(self.session["endpoint"], path, body=body,
+                                      credential=self.session["credential"])
+            except RelayError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, urllib.error.HTTPError) and cause.code in (401, 403):
+                    raise SharedHandoffUnavailable("The relay rejected the existing helper enrollment. "
+                                                   "No new credential was requested. Wait or cancel in KFPS.") from None
+                if isinstance(cause, urllib.error.HTTPError) and cause.code == 409:
+                    raise SharedHandoffUnavailable("Build reservation or publication conflict. "
+                                                   "Recheck the pending transfer in KFPS.") from None
+                if attempt or not isinstance(cause, OSError) or isinstance(cause, urllib.error.HTTPError):
+                    raise
+
+    def _operation(self, action):
+        body = {"protocol": 1, "build": self.build, "device_id": self.session["device_id"],
+                "request_id": str(uuid.uuid4())}
+        if action != "acquire":
+            if not self.lease_id:
+                raise RelayError("No current build reservation.")
+            body["lease_id"] = self.lease_id
+        response = self.request("/v1/builds/" + action, body)
+        if (response.get("build") != self.build or type(response["build"]["module_size"]) is not int
+                or type(response.get("protocol")) is not int or response["protocol"] != 1):
+            raise RelayError("Build reservation identity mismatch.")
+        if action == "release" and response.get("state") == "released":
+            self.lease_id = ""
+            return
+        if action == "acquire" and response.get("state") == "waiting":
+            raise SharedHandoffUnavailable("Another helper holds the reservation. Choose Wait or Cancel in KFPS.")
+        if action == "acquire" and response.get("state") == "already_published":
+            raise SharedHandoffUnavailable("This build was already published. Recheck the pending transfer in KFPS.")
+        lease_id = response.get("lease_id")
+        if (action == "release" or response.get("state") != "leased"
+                or not isinstance(lease_id, str)
+                or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", lease_id)
+                or type(response.get("expires_at")) is not int or response["expires_at"] <= 0
+                or (action == "renew" and lease_id != self.lease_id)):
+            raise RelayError("Build reservation not confirmed.")
+        self.lease_id = lease_id
+
+    def renew(self):
+        self._operation("renew")
+
+    def release(self):
+        if self.lease_id:
+            self._operation("release")
+
+
 def publish_profile_to_relay(
     raw_profile: Any,
     *,
@@ -372,24 +488,31 @@ def publish_profile_to_relay(
     dry_run: bool = False,
     store: RelayStateStore | None = None,
     requester: Callable[..., dict[str, Any]] = _request_json,
+    lease: BuildLease | None = None,
 ) -> dict[str, Any]:
     profile = _strict_profile(raw_profile)
     if dry_run:
         return {"published": False, "dry_run": True, "profile_id": profile["profile_id"]}
-    session = ensure_enrolled(
+    if lease is not None and (not lease.lease_id or not lease.verified or
+            any(profile.get(key) != lease.build[key] for key in ("game", "game_build", "module_size"))):
+        raise RelayError("The completed profile does not match the reserved build.")
+    session = lease.session if lease is not None else ensure_enrolled(
         relay_url=relay_url,
         enrollment_file=enrollment_file,
         store=store,
         requester=requester,
     )
-    response = requester(
-        session["endpoint"],
-        "/v1/submit",
-        body={"protocol": 1, "device_id": session["device_id"], "profile": profile},
-        credential=session["credential"],
-    )
+    body = {"protocol": 1, "device_id": session["device_id"], "profile": profile}
+    if lease is not None:
+        body["lease_id"] = lease.lease_id
+        body["build"] = lease.build
+        response = lease.request("/v1/submit", body)
+    else:
+        response = requester(session["endpoint"], "/v1/submit", body=body, credential=session["credential"])
     if response.get("accepted") is not True or response.get("profile_id") != profile["profile_id"]:
         raise RelayError("The RTTI relay did not confirm the submitted profile.")
+    if lease is not None:
+        lease.lease_id = ""  # A confirmed submission consumes the lease.
     return {
         "published": True,
         "dry_run": False,

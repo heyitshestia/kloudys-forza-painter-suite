@@ -1,5 +1,12 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.13
+
+- FH6 updated again? When you use Live game, KFPS now checks if someone's already calibrated your version. Steam and Xbox PC are kept separate.
+- If you're the first, you can help everyone on that version out with six quick checks. Use a spare 3000-circle template, not your actual design. The first scan takes the longest. KFPS shares the result, not your artwork.
+- Someone else on it already? You can wait for them or use Game saves instead.
+- If you get stuck, close the calibration window and send me a report with technical details. I can see which step went wrong now.
+
 ## 3.2.12
 
 - FH5 imports work a lot more like FH6 now. Pick your vinyl in Outputs, hit Send to game, then Game saves, FH5 and your store. No more digging through save files.

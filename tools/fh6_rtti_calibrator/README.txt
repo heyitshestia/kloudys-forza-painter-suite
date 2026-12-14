@@ -25,6 +25,32 @@ REQUIRED GAME SETUP
 The tool asks you to delete three layers between scans. Do not group layers,
 load another vinyl, or leave the editor while it is scanning.
 
+KFPS DESKTOP AND STANDALONE WORKFLOWS
+------------------------------------
+KFPS now provides a separate six-step window from Outputs > Live game.
+Anyone can choose Calibrate and share for an unrecognized exact build.
+No invitations, copied arguments or external install are required there.
+Community results never enter the enrolled publisher's registry.
+
+The following applies only to the standalone trusted publisher's optional
+--shared-build mode, not to the KFPS desktop window.
+
+Type YES only to reserve this build using an already enrolled Windows account.
+This entry point does not read invitations or initialize helper state. A
+missing/damaged record, nonstandard state location, endpoint override, or
+rejected credential cannot start calibration. The public KFPS client does not
+read the credential; the relay authenticates it inside the separate helper workflow.
+A conflict or unavailable service stops the coordinated run. Before reserving,
+the helper independently verifies the selected executable's OS-registered store,
+version, machine type, module size, workflow schema and streamed file SHA-256.
+It rechecks the file after each manual prompt and before publication. Only build
+metadata (not the executable or path) accompanies the existing trusted profile
+submission. Each scan prompt requires a successful lease renewal. A long pause or revoked/expired lease
+requires a new reservation. The existing validated submission consumes the
+lease; quitting releases it where possible. If acknowledgment is lost, check
+status and wait for server expiry rather than attempting an unleased submission.
+Normal non-coordinated helper invocations keep their existing behavior.
+
 AUTOMATIC PUBLICATION FOR TRUSTED HELPERS
 -----------------------------------------
 GitHub, GitHub CLI, and a GitHub account are not required. The standard helper

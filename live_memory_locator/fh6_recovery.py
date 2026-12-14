@@ -10,6 +10,7 @@ from fh6_rtti_registry import (
     empty_registry,
     load_registry_file,
     normalize_profile,
+    pinned_runtime_profile,
     registry_with_profile,
     write_registry_file,
 )
@@ -56,6 +57,9 @@ def load_local_profiles(root: str | Path) -> tuple[list[dict[str, Any]], str]:
 
 
 def merge_local_profiles(root: str | Path, profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    pinned = pinned_runtime_profile()
+    if pinned is not None:
+        return [pinned]
     local, _error = load_local_profiles(root)
     merged = []
     seen = set()
@@ -81,6 +85,11 @@ def merge_compatible_profile_variants(
     raw_profile: Mapping[str, Any],
 ) -> tuple[dict[str, Any], list[str]]:
     profile = normalize_profile(dict(raw_profile))
+    pinned = pinned_runtime_profile()
+    if pinned is not None:
+        if normalize_profile(pinned) != profile:
+            raise ValueError("The transfer is pinned to a different profile revision.")
+        return pinned, []
     target_key = _profile_compatibility_key(profile)
     candidates: list[dict[str, Any]] = []
     local, _error = load_local_profiles(root)

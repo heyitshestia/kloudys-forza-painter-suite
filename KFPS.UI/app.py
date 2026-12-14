@@ -331,7 +331,6 @@ def main(*, workspace_runtime=None):
         enabled=bool(startup_theme) and not settings.reducedMotion and (
             args.startup_preview or (not args.demo and not args.screenshot and not args.screenshot_dir
                                     and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")),
-        refresh_registry=should_preindex,
         muted=os.environ.get("KFPS_STARTUP_MUTED", "") == "1",
         theme=startup_theme or "app",
     )

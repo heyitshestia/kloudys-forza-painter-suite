@@ -100,7 +100,6 @@ class StartupSequenceTests(unittest.TestCase):
         service.beginLoading(); service.beginLoading()
         self.jsons.warmIndex.assert_called_once()
         self.assertTrue(service.ready)
-        self.assertIsNone(service._executor)
 
     def test_indexing_and_runtime_completion_gate(self):
         self.jsons.indexing = True
@@ -125,19 +124,18 @@ class StartupSequenceTests(unittest.TestCase):
         self.assertTrue(service.ready)
         self.assertTrue(self.jsons.indexing)
 
-    def test_registry_refresh_remains_owned_and_optional(self):
-        with patch("kfps_ui.startup_sequence_service.refresh_runtime_registry", return_value={"result":"cached"}) as refresh:
-            service = self.create(refresh_registry=True)
+    def test_startup_never_contacts_live_transfer_registry(self):
+        with patch("fh6_rtti_registry.refresh_runtime_registry") as refresh:
+            service = self.create()
             service.beginLoading()
             service.close()
-            refresh.assert_called_once_with(self.paths.app_root)
+            refresh.assert_not_called()
 
-    def test_close_is_idempotent_and_late_results_are_ignored(self):
+    def test_close_is_idempotent_and_late_loading_is_ignored(self):
         service = self.create()
         service.close(); service.close(); service.beginLoading()
         self.assertFalse(service.claim())
         self.jsons.warmIndex.assert_not_called()
-        service._record_registry_result({"result":"late"})
         self.logs.append.assert_not_called()
 
     def test_image_provider_keeps_only_latest_frame(self):

@@ -1,26 +1,26 @@
 # FH6 Shared Locator Profile Workflow
 
-KFPS reads the canonical profile registry from an isolated Cloudflare relay.
-The checked-in GitHub `RTTI.dat`, the last-good runtime cache, the packaged
-registry, the built-in profile, and the slower live-search paths remain ordered
-fallbacks. A relay or network outage does not remove an already known locator.
+In **Outputs > Live game**, a live FH6 import or export checks the running
+build. On a miss, anyone can select **Calibrate and share**, **Wait**,
+**Cancel**, or **Use Game saves**. There is no contributor signup for this
+window. Drawing, generating, Garage, startup and offline transfers need no
+calibration service.
 
-Trusted calibrator helpers enroll automatically from a bounded reusable campaign
-file in the prepared helper folder. Each Windows installation receives its own
-random, revocable credential protected for that Windows account with DPAPI.
-Helpers do not need prior approval, GitHub, GitHub CLI, or a repository account.
+The standalone publisher below remains a separate, enrolled route for the
+trusted registry. The desktop never installs, invokes or takes credentials
+from an external helper.
 
 ## Purpose
 
 FH6 game updates can move the MSVC RTTI descriptor and vtable used to locate the editable `CLiveryGroup`. KFPS previously kept one calibrated profile directly in `fh6_probe.py`, so every game update required an application commit before users regained the fast locator.
 
-The shared profile workflow separates that volatile data from the application release cycle:
+The trusted publisher workflow separates that volatile data from the application release cycle:
 
 1. A trusted helper runs the read-only six-step calibrator.
 2. The calibrator accepts a result only when one locator identity persists across all six fixed layer counts.
 3. It converts full local evidence into a minimal, module-relative profile.
 4. The helper's enrolled calibrator submits that profile to the isolated Cloudflare relay.
-5. KFPS refreshes and caches `RTTI.dat` before a live FH6 locator run.
+5. KFPS checks the build binding and retrieves the exact published profile.
 6. A guarded GitHub Action mirrors the relay into the checked-in fallback within five minutes.
 7. KFPS verifies the profile against the running game before using it.
 
@@ -28,7 +28,7 @@ No KFPS version bump or release bundle is required for a data-only profile updat
 
 ## Trust Model
 
-The calibrator contains no GitHub token, OAuth secret, signing key, administrator
+The standalone calibrator contains no GitHub token, OAuth secret, signing key, administrator
 secret, or Cloudflare account credential. The owner creates an expiring
 auto-enrollment campaign with a fixed device limit and saves its reusable
 `rtti-enrollment.json` in the clean BASE package. A new PC presents that campaign
@@ -138,17 +138,123 @@ the normalized privacy-safe profile, never the original calibration evidence.
 
 ## Runtime Refresh
 
-`fh6_rtti_registry.py` obtains and reads profiles in this order:
+The desktop Outputs page now gates **FH6 online import/export**, before the
+existing bridge starts. It identifies the selected running game, not a
+Garage model installation. Steam requires a matching Steam install registration,
+game version, x64 executable image size and full-file SHA-256. Steam hash reuse
+requires unchanged file identity, size, last-write time and Windows change time.
 
-1. Cloudflare relay, saved atomically to `runtime/fh6-rtti/RTTI.dat`;
-2. raw GitHub `RTTI.dat` if the relay request fails;
-3. the previous last-good runtime cache if every network request fails;
-4. packaged repository-root `RTTI.dat`;
-5. the built-in profile retained in `fh6_probe.py`.
+For Xbox PC, the running game's executable must be directly under the registered
+Microsoft.ForteBaseGame package root. The client checks the Windows registration,
+four-part package version and x64 identity without opening the protected
+executable file. This is a separate community key, not an executable hash or a
+trusted grant. The helper rechecks the registration at each step and requires
+the submitted image size to match the observed module. The live transfer still
+validates the profile against the game. Missing or conflicting registrations
+block calibration; do not change game permissions.
 
-KFPS refreshes this cache during normal application startup as well as before a live locator run. The remote check is throttled to once every 15 minutes after success and once per minute after failure. Writes are atomic, updater-safe runtime data is retained across program updates, and a failed or invalid download does not replace the last valid cache. The most recently validated profile therefore remains available when KFPS or FH6 is later used without internet access. Set `KFPS_DISABLE_RTTI_UPDATE=1` to disable network refresh or `KFPS_FORCE_RTTI_UPDATE=1` for one forced check.
+Both keys include the store and six-step schema. No executable bytes, process ID,
+local path, save or Studio source are sent. Startup and offline save operations
+do not query build status. A new game version requires its own current record,
+even when the previous calibration value happens to be identical.
 
-Every candidate is verified against live process memory. If no shared profile matches, KFPS continues through `update-codes.dat`, class-name RTTI scanning, and the slower layout/count fallback.
+The public [build status contract](../tools/fh6_rtti_relay_worker/BUILD_PROTOCOL.md)
+distinguishes a trusted approval from a community candidate. Both require the exact applicable build key, the recomputed profile ID
+and a second SHA-256 for the entire normalized profile revision. A different
+store may legitimately have the same version/size or even identical profile
+bytes: neither proves an approval for the selected executable.
+
+`runtime/fh6-rtti/accepted/` stores the validated profile, exact status and
+ETag by full key. A restart can reuse these bytes after fresh status validation.
+A matching relay status 304 is accepted only with the validator for the same
+saved status representation. On DNS/connectivity loss, a pre-response timeout
+or HTTP 502/503/504 from the status endpoint only, the client can use the last
+accepted exact record for up to 900 seconds after its last verified online
+200/304. Its contents and verification time must match a same-account Windows
+DPAPI seal. This is last-known approval, not proof against an intervening
+revocation. Rollback to before the verification time, expiry, an invalid seal
+or an exact-key mismatch prevents offline use; offline use never refreshes
+the clock. No helper credential is involved. TLS, policy/permission errors,
+malformed responses and wrong revisions never trigger the exception. Negative
+status invalidates the accepted record. Otherwise the UI offers Retry/Cancel.
+
+## In-app wizard
+
+**Calibrate and share** rechecks the build and local access, then requests one temporary
+reservation. Only the winner starts the guided checks. Nothing is reserved
+while the user reads or declines the invitation. Contributors use a separate
+non-modal window, not a console or a second installation.
+
+If Windows denies access to the running game, **Run calibrator as administrator**
+is a separate choice. Windows may show a User Account Control (UAC) prompt for
+the bundled Python runtime. Declining stops the attempt. The separate window
+cannot launch live transfers or write a local results file. It checks the
+original game and build again. After successful sharing, close that window;
+the normal workspace checks the relay again before offering **Resume transfer**.
+If access is still denied, use **Game saves**. Administrator access does not
+guarantee that the game allows calibration or subsequent live transfers.
+
+1. In FH6, open a disposable, ungrouped plain-circle template with 3000 layers.
+   Do not use the design you want to keep. Select **Scan 3000 layers**.
+   The first accepted scan locates the template. The next five checks verify
+   the current count on that same template without searching again. This
+   match is kept only for this attempt, not saved or uploaded.
+2. When a step is accepted, remove three circles from the test template.
+   Check the displayed count before clicking the next Scan button. The six
+   counts are 3000, 2997, 2994, 2991, 2988 and 2985.
+3. An unverified or ambiguous step does not advance. Retry that count without
+   deleting more layers. If you switched templates, use **Start over** with
+   a fresh 3000-layer template. This discards the previous match. **Close**
+   during the checks cancels the pending transfer. An upload already sent
+   cannot be recalled.
+4. Only a complete, high-confidence result is submitted automatically.
+   When the normal window saves a copy, **Open results folder** shows it under
+   `runtime/fh6-rtti/calibration-results/<run>/RTTI.dat` when writable.
+   No raw evidence files, artwork, application account or local paths are sent.
+5. On success, close the wizard, return to the original group in FH6, then
+   select **Resume transfer**. The app checks the original request again.
+   A user who only waited does not have to change templates or restart KFPS.
+
+For troubleshooting, close the helper first, then use **Report a Problem**
+with technical details enabled. Private app logs record the operation, store,
+game version, lookup result, step and elapsed time (milliseconds since the
+previous phase). An elevated helper returns only a bounded outcome and step
+on exit; the parent records the total wait time. No raw calibration samples,
+addresses, file paths or credentials are part of these events.
+
+Anonymous results are **not trusted publications**. They are scoped to one
+build, pass the profile and evidence checks, and must still pass the normal
+local game, editor and layer validation. Only a successful transfer can add
+one to the short-lived sealed cache. Identical retries do not republish.
+Conflicting results cannot overwrite an accepted result. An enrolled publisher
+can supersede a community candidate. The service cannot independently attest
+a contributor's PC, so malformed data and failed checks must never grant access.
+
+Access denial on an XboxGames or Steam library executable is an installation
+access failure, not a registry outage. No hash, storefront identity or
+calibration offer is inferred from that location. Use a supported offline
+workflow rather than altering game permissions.
+
+**Wait** checks the original pending operation every 30 seconds.
+An active reservation enters waiting directly. Approval resumes only that
+explicit operation, once, after revalidating the original PID/creation time,
+exact build, selected import path and input file identity. Its layer count and
+clear-unused option are frozen. **Cancel** or closing the app discards the
+pending operation; restart does not replay a transfer.
+
+The approved profile bytes and revision are passed only to that child job.
+Its existing registry reader receives exactly one immutable profile, independent
+of mutable registry ordering or local recovery variants. Invalid pins fail
+closed. Unpinned tools keep their existing registry behavior. When a reservation
+ends without publication, the UI returns to the calibration choices.
+
+Unpinned standalone commands retain their existing legacy registry refresh
+policy. The desktop no longer refreshes the registry at startup. Network errors
+without an eligible exact cache offer Retry or Cancel, never a new calibration.
+
+The low-level locator still validates each candidate and retains its original
+fallbacks after an authorized transfer starts. Those paths are not a fallback
+for an unsuccessful desktop preflight.
 
 ## Trusted Helper Setup
 

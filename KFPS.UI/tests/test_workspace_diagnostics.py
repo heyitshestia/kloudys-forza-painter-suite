@@ -251,16 +251,17 @@ class WorkspaceDiagnosticsTests(unittest.TestCase):
         self.assertEqual(rows[0]['operation'], rows[1]['operation'])
         self.assert_private_absent(self.events())
 
-    def test_actual_startup_failure_ready_and_registry_error(self):
+    def test_actual_startup_failure_ready_without_registry_access(self):
         from kfps_ui.startup_sequence_service import StartupSequenceService
         jsons = SimpleNamespace(warmIndex=Mock(), indexing=False)
         startup = StartupSequenceService(SimpleNamespace(runtime_root=self.root, asset_root=self.root),
                                          jsons, SimpleNamespace(checking=False), self.log, theme='app')
         self.addCleanup(startup.close)
-        startup.beginLoading()
+        with patch("kfps_ui.fh6_build_preflight.ApprovalClient.check") as lookup:
+            startup.beginLoading()
+            lookup.assert_not_called()
         self.assertEqual(self.events('startup.index')[-1]['outcome'], 'ready')
-        startup._record_registry_result({'result': 'error', 'error': PRIVATE})
-        self.assertEqual(self.events('startup.registry')[-1]['outcome'], 'failed')
+        self.assertFalse(self.events('startup.registry'))
         failing = StartupSequenceService(SimpleNamespace(runtime_root=self.root, asset_root=self.root),
             SimpleNamespace(warmIndex=Mock(side_effect=OSError(PRIVATE))), SimpleNamespace(checking=False), self.log, theme='app')
         self.addCleanup(failing.close)

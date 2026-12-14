@@ -33,6 +33,7 @@ MIN_MODULE_SIZE = 1024 * 1024
 MAX_MODULE_SIZE = 1024 * 1024 * 1024
 REMOTE_CACHE_TTL_SECONDS = 15 * 60
 REMOTE_FAILURE_TTL_SECONDS = 60
+PROFILE_PIN_ENV = "KFPS_FH6_TRANSFER_PROFILE_PIN"
 
 
 class RegistryError(ValueError):
@@ -465,6 +466,58 @@ def refresh_runtime_registry(
     )
 
 
+def is_xbox_package(build: Any) -> bool:
+    """An OS package identity is not a file fingerprint or a trusted grant."""
+    if not isinstance(build, dict):
+        return False
+    version = build.get("game_build")
+    return (isinstance(version, str)
+            and bool(re.fullmatch(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){3}", version))
+            and max(map(int, version.split("."))) <= 65535
+            and build == {
+                "game": "fh6", "storefront": "xbox", "game_build": version, "arch": "x64",
+                "calibration_schema": "six_step_template_calibration_v1",
+                "package_full_name": f"Microsoft.ForteBaseGame_{version}_x64__8wekyb3d8bbwe",
+            })
+
+
+def pinned_runtime_profile():
+    """A transfer-specific data snapshot; never consult mutable registries when pinned."""
+    if PROFILE_PIN_ENV not in os.environ:
+        return None
+    try:
+        data = os.environ[PROFILE_PIN_ENV]
+        if not data or len(data.encode("utf-8")) > 16384:
+            raise ValueError
+        record = json.loads(data)
+        p = normalize_profile(record["profile"])
+        build = record["build"]
+        wire = json.dumps(record["profile"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        canonical = json.dumps(p, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if (wire != canonical or p["profile_id"] != record["profile_id"]
+                or hashlib.sha256(wire.encode("utf-8")).hexdigest() != record["profile_sha256"]
+                or not isinstance(build, dict)):
+            raise ValueError
+        if is_xbox_package(build):
+            evidence = p["evidence"]
+            if (p["game_build"] != build["game_build"] or p["game"] != build["game"]
+                    or evidence["workflow"] != "six_step_template_calibration"
+                    or evidence["confidence"] not in ("high", "very_high") or evidence["scan_count"] < 6
+                    or tuple(evidence["distinct_counts"]) != EXPECTED_CALIBRATION_COUNTS):
+                raise ValueError
+        elif (set(build) != {"game", "game_build", "module_size", "storefront", "arch", "calibration_schema", "exe_sha256"}
+                or any(p[key] != build[key] for key in ("game", "game_build", "module_size"))
+                or type(build["module_size"]) is not int or build["storefront"] not in ("steam", "xbox")
+                or build["arch"] != "x64" or build["calibration_schema"] != "six_step_template_calibration_v1"
+                or not re.fullmatch(r"[0-9a-f]{64}", build["exe_sha256"])
+                or not re.fullmatch(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){3}", build["game_build"])
+                or max(map(int, build["game_build"].split("."))) > 65535):
+            raise ValueError
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RegistryError("Invalid transfer profile pin; no fallback is permitted.") from exc
+    return {**p, "_registry_source": "transfer_pin"}
+
+
 def load_runtime_profiles(
     root: Path,
     fallback_profile: Any,
@@ -474,6 +527,10 @@ def load_runtime_profiles(
     downloader: Callable[[str], dict[str, Any]] | None = None,
     now: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    pinned = pinned_runtime_profile()
+    if pinned is not None:
+        return [pinned], {"refresh": {"attempted": False, "updated": False, "result": "pinned"},
+                          "profile_count": 1, "cache_path": "", "load_errors": []}
     root = Path(root)
     cache_path = root / "runtime" / "fh6-rtti" / DEFAULT_REGISTRY_PATH
     local_path = root / DEFAULT_REGISTRY_PATH

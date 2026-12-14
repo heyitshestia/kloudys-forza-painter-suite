@@ -28,12 +28,19 @@ from fh6_rtti_registry import (
     registry_with_profile,
     write_registry_file,
 )
-from rtti_relay_client import (
-    DEFAULT_RELAY_URL,
-    RelayError,
-    publish_profile_to_relay,
-    relay_publish_readiness,
-)
+if __package__:
+    from .fh6_build_identity import Build
+    from . import rtti_relay_client as relay
+else:
+    from fh6_build_identity import Build
+    import rtti_relay_client as relay
+
+BuildLease = relay.BuildLease
+SharedHandoffUnavailable = relay.SharedHandoffUnavailable
+DEFAULT_RELAY_URL = relay.DEFAULT_RELAY_URL
+RelayError = relay.RelayError
+publish_profile_to_relay = relay.publish_profile_to_relay
+relay_publish_readiness = relay.relay_publish_readiness
 
 
 PROCESS_QUERY_INFORMATION = 0x0400
@@ -219,11 +226,15 @@ def process_image_path(pid: int) -> str | None:
 def find_main_module(pid: int) -> dict | None:
     snap = k32.CreateToolhelp32Snapshot(0x00000008 | 0x00000010, int(pid))
     if snap == wintypes.HANDLE(-1).value:
+        if ctypes.get_last_error() == 5:
+            raise ctypes.WinError(5)
         return None
     try:
         entry = MODULEENTRY32W()
         entry.dwSize = ctypes.sizeof(MODULEENTRY32W)
         ok = k32.Module32FirstW(snap, ctypes.byref(entry))
+        if not ok and ctypes.get_last_error() == 5:
+            raise ctypes.WinError(5)
         modules = []
         while ok:
             modules.append(
@@ -251,11 +262,13 @@ def is_readable(protect: int) -> bool:
     return not (protect & PAGE_GUARD or protect & PAGE_NOACCESS) and bool(protect & READABLE_MASK)
 
 
-def iter_regions(handle, region_type: int | None = None, writable_only: bool = False) -> list[dict]:
+def iter_regions(handle, region_type: int | None = None, writable_only: bool = False, *, checkpoint=None) -> list[dict]:
     regions = []
     addr = USER_MIN
     info = MBI()
     while addr < USER_MAX:
+        if checkpoint:
+            checkpoint()
         if not k32.VirtualQueryEx(handle, addr, ctypes.byref(info), ctypes.sizeof(info)):
             addr += 0x10000
             continue
@@ -408,13 +421,83 @@ def score_table(handle, contains, table: int, count: int) -> tuple[int, list[dic
     return score + valid_ptrs * 2, samples
 
 
-def scan_layout_candidates(handle, rw_regions, contains, count: int, max_seconds: int = 45) -> list[dict]:
+def _template_ranges(handle):
+    """Build a small on-demand range cache for targeted address validation."""
+    ranges: list[tuple[int, int]] = []
+
+    def contains(value: int, size: int = 1) -> bool:
+        value = int(value)
+        if not (USER_MIN <= value <= USER_MAX) or size < 1:
+            return False
+        for start, end in ranges:
+            if start <= value and value + size <= end:
+                return True
+        info = MBI()
+        if not k32.VirtualQueryEx(handle, value, ctypes.byref(info), ctypes.sizeof(info)):
+            return False
+        base = int(info.BaseAddress or 0)
+        end = base + int(info.RegionSize)
+        protect = int(info.Protect)
+        valid = (
+            int(info.State) == MEM_COMMIT
+            and int(info.Type) == MEM_PRIVATE
+            and is_rw(protect)
+            and base <= value
+            and value + size <= end
+        )
+        if valid:
+            ranges.append((base, end))
+        return valid
+
+    return contains
+
+
+def inspect_group_candidate(
+    handle,
+    contains,
+    group: int,
+    count: int,
+    *,
+    expected_table: int | None = None,
+) -> dict | None:
+    if not group or not contains(group, GROUP_HEADER_READ):
+        return None
+    if expected_table is not None and read_u16(handle, group + GROUP_COUNT_OFF) != count:
+        return None
+    table = read_u64(handle, group + GROUP_TABLE_OFF)
+    table_end = read_u64(handle, group + GROUP_TABLE_END_OFF)
+    table_cap = read_u64(handle, group + GROUP_TABLE_CAPACITY_OFF)
+    if not table or not table_end or not table_cap:
+        return None
+    if expected_table is not None and table != expected_table:
+        return None
+    if table_end != table + count * 8 or table_cap < table_end:
+        return None
+    if not contains(table, max(8, count * 8)):
+        return None
+    score, samples = score_table(handle, contains, table, count)
+    if score <= 0:
+        return None
+    return {
+        "score": score,
+        "group": group,
+        "table": table,
+        "table_end": table_end,
+        "table_capacity": table_cap,
+        "vtable": read_u64(handle, group),
+        "samples": samples,
+    }
+
+
+def scan_layout_candidates(handle, rw_regions, contains, count: int, max_seconds: int = 45, *, checkpoint=None) -> list[dict]:
     pattern = struct.pack("<H", count)
     start_time = time.monotonic()
     candidates = []
     seen = set()
     scanned_mb = 0.0
     for idx, region in enumerate(rw_regions, start=1):
+        if checkpoint:
+            checkpoint()
         if max_seconds and time.monotonic() - start_time > max_seconds:
             break
         raw = read_memory(handle, region["base"], min(region["size"], MAX_PRIVATE_READ))
@@ -426,33 +509,15 @@ def scan_layout_candidates(handle, rw_regions, contains, count: int, max_seconds
                 break
             pos = hit + 1
             group = region["base"] + hit - GROUP_COUNT_OFF
+            if checkpoint:
+                checkpoint()
             if group in seen or not contains(group, GROUP_HEADER_READ):
                 continue
             seen.add(group)
-            table = read_u64(handle, group + GROUP_TABLE_OFF)
-            table_end = read_u64(handle, group + GROUP_TABLE_END_OFF)
-            table_cap = read_u64(handle, group + GROUP_TABLE_CAPACITY_OFF)
-            if not table or not table_end or not table_cap:
+            candidate = inspect_group_candidate(handle, contains, group, count)
+            if candidate is None:
                 continue
-            if table_end != table + count * 8 or table_cap < table_end:
-                continue
-            if not contains(table, count * 8):
-                continue
-            score, samples = score_table(handle, contains, table, count)
-            if score <= 0:
-                continue
-            vtable = read_u64(handle, group)
-            candidates.append(
-                {
-                    "score": score,
-                    "group": group,
-                    "table": table,
-                    "table_end": table_end,
-                    "table_capacity": table_cap,
-                    "vtable": vtable,
-                    "samples": samples,
-                }
-            )
+            candidates.append(candidate)
             candidates.sort(key=lambda item: item["score"], reverse=True)
             del candidates[40:]
         if idx % 300 == 0:
@@ -607,11 +672,15 @@ def derive_rtti_from_group(handle, image_contains, module_base: int, group: int,
     }
 
 
-def save_result(out_dir: Path, result: dict) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _stamp_result(result: dict) -> None:
     result["created_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     result["format"] = "kfps_clivery_rtti_calibration_v1"
     result["calibrator_version"] = CALIBRATOR_VERSION
+
+
+def save_result(out_dir: Path, result: dict) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _stamp_result(result)
     json_path = out_dir / "clivery-rtti-latest.json"
     json_path.write_text(json.dumps(result, indent=2, default=hx), encoding="utf-8")
 
@@ -705,30 +774,48 @@ def rtti_identity(rtti: dict, module_base: int) -> str:
     return f"desc=0x{descriptor_offset:x}|vt=0x{primary_vtable:x}|type={type_name}"
 
 
-def scan_rtti_evidence(pid: int, module: dict, layer_count: int) -> tuple[list[dict], list[dict], int]:
+def scan_rtti_evidence(pid: int, module: dict, layer_count: int, *, guide=None) -> tuple[list[dict], list[dict], int]:
+    checkpoint = guide.check_cancelled if guide is not None else None
+    if checkpoint:
+        checkpoint()
     handle = open_process(pid, read=True)
     try:
-        image_regions = iter_regions(handle, MEM_IMAGE, writable_only=False)
-        rw_regions = iter_regions(handle, MEM_PRIVATE, writable_only=True)
-        image_contains = build_contains(image_regions)
-        rw_contains = build_contains(rw_regions)
         module_base = int(module["base"])
-
-        evidence = []
-        rtti, matches = fast_descriptor_search(handle, image_regions, image_contains, module_base)
-        if rtti:
-            evidence.append(
-                {
-                    "key": rtti_identity(rtti, module_base),
-                    "rtti": rtti,
-                    "source": "fast_descriptor_pattern",
-                    "candidate": None,
-                    "layer_count": layer_count,
-                }
-            )
-
-        candidates = scan_layout_candidates(handle, rw_regions, rw_contains, layer_count, max_seconds=60)
+        evidence, matches = [], []
+        if guide is not None and guide.completed:
+            # Like the standalone wizard, never rediscover or switch templates
+            # after step one. Recheck the live count and identity on every click.
+            anchor = guide.anchor
+            if anchor is None:
+                return [], [], 0
+            candidate = inspect_group_candidate(handle, _template_ranges(handle), anchor.group,
+                                                layer_count, expected_table=anchor.table)
+            if not candidate or candidate["vtable"] != anchor.vtable:
+                return [], [], 0
+            candidates = [candidate]
+            image_contains = build_contains([{"base": module_base, "end": module_base + int(module["size"])}])
+        else:
+            image_regions = iter_regions(handle, MEM_IMAGE, writable_only=False, checkpoint=checkpoint)
+            rw_regions = iter_regions(handle, MEM_PRIVATE, writable_only=True, checkpoint=checkpoint)
+            image_contains = build_contains(image_regions)
+            rw_contains = build_contains(rw_regions)
+            # The desktop only accepts actual template observations. A type
+            # pattern alone cannot confirm a layer count.
+            if guide is None:
+                rtti, matches = fast_descriptor_search(handle, image_regions, image_contains, module_base)
+                if rtti:
+                    evidence.append({
+                        "key": rtti_identity(rtti, module_base),
+                        "rtti": rtti,
+                        "source": "fast_descriptor_pattern",
+                        "candidate": None,
+                        "layer_count": layer_count,
+                    })
+            candidates = scan_layout_candidates(handle, rw_regions, rw_contains, layer_count,
+                                                max_seconds=60, checkpoint=checkpoint)
         for candidate in candidates[:20]:
+            if checkpoint:
+                checkpoint()
             rtti = derive_rtti_from_group(
                 handle,
                 image_contains,
@@ -979,21 +1066,37 @@ def six_step_template_calibration(
     dry_run_publish: bool = False,
     relay_url: str = DEFAULT_RELAY_URL,
     enrollment_file: Path | None = None,
+    lease: BuildLease | None = None,
+    guide=None,
 ) -> int:
-    print()
-    print("KFPS FH6 6-Step Locator Calibration")
-    print("READ-ONLY: this tool only scans FH6 memory. It never writes to the game.")
-    print()
-    print("Prerequisite before pressing Enter:")
-    print("  1. Open FH6.")
-    print("  2. Open a flat, ungrouped 3000-layer plain circle template in the vinyl editor.")
-    print("  3. Keep FH6 open on that editor screen.")
-    print()
+    # The desktop supplies its own prompts and consumes only the final profile.
+    # No standalone enrollment, evidence files or console I/O in that mode.
+    if guide is not None and (lease is not None or auto_publish or dry_run_publish):
+        raise ValueError("Choose exactly one calibration workflow")
+    def quiet(*_args):
+        pass
 
-    pid, exe = find_forza_pid()
+    emit, detail = (quiet, quiet) if guide is not None else (print, log)
+    emit()
+    emit("KFPS FH6 6-Step Locator Calibration")
+    emit("READ-ONLY: this tool only scans FH6 memory. It never writes to the game.")
+    emit()
+    emit("Prerequisite before pressing Enter:")
+    emit("  1. Open FH6.")
+    emit("  2. Open a flat, ungrouped 3000-layer plain circle template in the vinyl editor.")
+    emit("  3. Keep FH6 open on that editor screen.")
+    emit()
+
+    pid, exe = guide.target() if guide is not None else find_forza_pid()
     module = find_main_module(pid)
     if not module:
         raise RuntimeError("Could not identify the FH6 main module.")
+
+    if guide is not None:
+        guide.prepare(module)
+    if lease is not None:
+        lease.verify_file(module.get("path"), module["size"])
+        lease.acquire(relay_url, enrollment_file)
 
     out_dir = Path("calibration-results") / safe_name(f"six_step_{time.strftime('%Y%m%d-%H%M%S')}")
     observations_by_key: dict[str, list[dict]] = {}
@@ -1006,35 +1109,50 @@ def six_step_template_calibration(
     if auto_publish and dry_run_publish:
         publish_ready = True
         publish_status = "dry run; no remote file will be changed"
+    elif lease is not None:
+        publish_ready, publish_status = True, "authorized helper holds this exact build reservation"
     elif auto_publish:
         publish_ready, publish_status = relay_publish_readiness(
             relay_url=relay_url,
             enrollment_file=enrollment_file,
         )
 
-    log("Using detected FH6 process.")
-    log(f"Main module: {module['name']} size={module['size']}")
-    print(f"Shared profile publication: {publish_status}")
-    print()
+    detail("Using detected FH6 process.")
+    detail(f"Main module: {module['name']} size={module['size']}")
+    emit(f"Shared profile publication: {publish_status}")
+    emit()
 
     previous_count = None
     for step, target_count in enumerate(FIXED_SIX_STEP_COUNTS, start=1):
         if step == 1:
-            print(f"Step {step}/6: confirm FH6 shows the open {target_count}-layer template.")
-            print("Do not change anything yet.")
+            emit(f"Step {step}/6: confirm FH6 shows the open {target_count}-layer template.")
+            emit("Do not change anything yet.")
             prompt = f"Press Enter to scan step {step}/6 at {target_count} layers, or type Q to stop: "
         else:
             delete_count = previous_count - target_count
-            print(f"Step {step}/6: delete {delete_count} layer(s) in FH6 so the editor shows {target_count} layers.")
+            emit(f"Step {step}/6: delete {delete_count} layer(s) in FH6 so the editor shows {target_count} layers.")
             prompt = f"After FH6 shows {target_count} layers, press Enter to scan step {step}/6, or type Q to stop: "
-        command = input(prompt).strip().lower()
-        if command == "q":
-            break
+        if guide is None:
+            command = input(prompt).strip().lower()
+            if command == "q" or (lease is not None and command):
+                break
 
-        evidence, candidates, pattern_hits = scan_rtti_evidence(pid, module, target_count)
+        while True:
+            if guide is not None:
+                guide.confirm(step, target_count, module)
+            if lease is not None:
+                lease.verify_file(module.get("path"), module["size"])
+                lease.renew()  # A prompt may have outlasted the server's reservation.
+            if guide is None:
+                evidence, candidates, pattern_hits = scan_rtti_evidence(pid, module, target_count)
+                break
+            evidence, candidates, pattern_hits = scan_rtti_evidence(pid, module, target_count, guide=guide)
+            evidence = guide.accepted_evidence(step, evidence)
+            if evidence:
+                break
         completed_step = step
         latest_candidates = candidates
-        log(
+        detail(
             f"Scan {step}: layer_count={target_count}, layout_candidates={len(candidates)}, "
             f"pattern_hits={pattern_hits}, locator_hits={len(evidence)}"
         )
@@ -1044,7 +1162,7 @@ def six_step_template_calibration(
         locked = []
         for key, observations in observations_by_key.items():
             summary = observation_summary(observations)
-            log(
+            detail(
                 f"  evidence candidate: scans={summary['scans']} "
                 f"counts={','.join(str(c) for c in summary['distinct_counts']) or 'none'}"
             )
@@ -1059,20 +1177,23 @@ def six_step_template_calibration(
                 "completed_step": step,
                 "required_scans": required_scans,
             }
+            if guide is not None:
+                saved_keys.add(key)
+                continue
             path = save_result(out_dir, result)
             if key in saved_keys:
-                log(f"Updated locked locator with {len(observations)} confirming scan(s): {path}")
+                detail(f"Updated locked locator with {len(observations)} confirming scan(s): {path}")
             else:
                 saved_keys.add(key)
-                log(f"LOCKED locator after {len(observations)} confirming scan(s): {path}")
-            log(f"Confidence: {result['rtti'].get('confidence')}")
+                detail(f"LOCKED locator after {len(observations)} confirming scan(s): {path}")
+            detail(f"Confidence: {result['rtti'].get('confidence')}")
 
         if saved_keys and step >= 4:
-            print()
-            print("A locator was already locked with repeated evidence.")
-            print("Continue the remaining steps for stronger confirmation, or type Q at the next prompt to stop.")
+            emit()
+            emit("A locator was already locked with repeated evidence.")
+            emit("Continue the remaining steps for stronger confirmation, or type Q at the next prompt to stop.")
         previous_count = target_count
-        print()
+        emit()
 
     if saved_keys:
         publishable = {}
@@ -1088,7 +1209,10 @@ def six_step_template_calibration(
                 "completed_step": completed_step,
                 "required_scans": required_scans,
             }
-            save_result(out_dir, result)
+            if guide is None:
+                save_result(out_dir, result)
+            else:
+                _stamp_result(result)
             try:
                 profile = profile_from_calibration_result(result, require_complete=True)
             except RegistryError:
@@ -1096,39 +1220,47 @@ def six_step_template_calibration(
             publishable[profile["profile_id"]] = (result, profile)
 
         if completed_step < len(FIXED_SIX_STEP_COUNTS):
-            print("Calibration stopped before all six scans completed. Nothing was published.")
-            print(f"Local evidence remains in: {out_dir.resolve()}")
+            emit("Calibration stopped before all six scans completed. Nothing was published.")
+            emit(f"Local evidence remains in: {out_dir.resolve()}")
             return 1
         if len(publishable) != 1:
-            print(
+            emit(
                 "Calibration did not produce exactly one stable six-scan profile. "
                 "Nothing was published."
             )
-            print(f"Keep the local evidence for review: {out_dir.resolve()}")
+            emit(f"Keep the local evidence for review: {out_dir.resolve()}")
             return 1
 
         _result, profile = next(iter(publishable.values()))
+        if guide is not None:
+            guide.complete(profile, module)
+            return 0
+        if lease is not None:
+            lease.verify_file(module.get("path"), module["size"])
+            if profile["game_build"] and profile["game_build"] != lease.build["game_build"]:
+                raise RelayError("Evidence version disagrees with the verified executable.")
+            profile["game_build"] = lease.build["game_build"]
         local_registry = registry_with_profile(empty_registry(), profile)
         registry_path = out_dir / "RTTI.dat"
         write_registry_file(registry_path, local_registry)
 
-        print("Calibration complete. Use the newest files in:")
-        print(out_dir.resolve())
-        print()
-        print("Files to use:")
-        print("  clivery-rtti-latest.json")
-        print("  clivery-rtti-offsets.txt")
-        print("  update-codes.dat")
-        print("  RTTI.dat (privacy-safe shared profile)")
-        print()
-        print("The full evidence files stay local. Only RTTI.dat is eligible for publication.")
+        emit("Calibration complete. Use the newest files in:")
+        emit(out_dir.resolve())
+        emit()
+        emit("Files to use:")
+        emit("  clivery-rtti-latest.json")
+        emit("  clivery-rtti-offsets.txt")
+        emit("  update-codes.dat")
+        emit("  RTTI.dat (privacy-safe shared profile)")
+        emit()
+        emit("The full evidence files stay local. Only RTTI.dat is eligible for publication.")
 
         if not auto_publish:
-            print("Automatic publication was disabled. RTTI.dat was saved locally only.")
+            emit("Automatic publication was disabled. RTTI.dat was saved locally only.")
             return 0
         if not publish_ready:
-            print(f"Automatic publication could not run: {publish_status}")
-            print("Ask the KFPS administrator to reset this helper enrollment, then use --publish-result.")
+            emit(f"Automatic publication could not run: {publish_status}")
+            emit("Ask the KFPS administrator to reset this helper enrollment, then use --publish-result.")
             return 2
         try:
             publication = publish_profile_to_relay(
@@ -1136,19 +1268,20 @@ def six_step_template_calibration(
                 relay_url=relay_url,
                 enrollment_file=enrollment_file,
                 dry_run=dry_run_publish,
+                lease=lease,
             )
         except RelayError as exc:
-            print(f"Automatic publication failed: {exc}")
-            print("RTTI.dat is safe locally; no partial remote update was accepted.")
+            emit("Coordinated publication not confirmed." if lease is not None else f"Automatic publication failed: {exc}")
+            emit("RTTI.dat remains available locally.")
             return 2
         if publication["dry_run"]:
-            print("Publication dry run passed. The remote registry was not changed.")
+            emit("Publication dry run passed. The remote registry was not changed.")
         else:
-            print("Shared FH6 locator profile published successfully.")
+            emit("Shared FH6 locator profile published successfully.")
         return 0
 
-    print("Calibration did not lock a repeated locator candidate.")
-    print("Retry with a flat ungrouped 3000-circle template, or send the calibration-results folder for analysis.")
+    emit("Calibration did not lock a repeated locator candidate.")
+    emit("Retry with a flat ungrouped 3000-circle template, or send the calibration-results folder for analysis.")
     return 1
 
 
@@ -1215,10 +1348,14 @@ def parse_args() -> argparse.Namespace:
         help="Validate and publish a previously completed six-step calibration result.",
     )
     parser.add_argument("--relay-url", default=DEFAULT_RELAY_URL, help=argparse.SUPPRESS)
+    parser.add_argument("--shared-build", nargs=6, metavar=("STORE", "VERSION", "MODULE_BYTES", "ARCH", "SCHEMA", "EXE_SHA256"),
+                        help="Reserve this exact missing build before manual calibration.")
     parser.add_argument("--enrollment-file", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.no_publish and args.dry_run_publish:
         parser.error("--no-publish and --dry-run-publish cannot be used together")
+    if args.shared_build and (args.no_publish or args.dry_run_publish or args.publish_result):
+        parser.error("--shared-build requires the normal trusted six-step publication workflow")
     return args
 
 
@@ -1235,20 +1372,42 @@ def main() -> int:
     if os.name != "nt":
         print("This calibrator only runs on Windows because it reads the FH6 process.")
         return 1
+    lease = None
     try:
+        if args.shared_build:
+            store, version, size, arch, schema, fingerprint = args.shared_build
+            lease = BuildLease(Build("fh6", version, int(size), store, arch, schema, fingerprint))
+            print(f"Reserve {store} FH6 {version} ({arch}, module size {size}, SHA-256 {fingerprint})?")
+            if input("Type YES to continue, or press Enter to cancel: ").strip() != "YES":
+                print("Cancelled. No reservation or calibration started.")
+                return 1
+            lease.require_enrollment(args.relay_url, args.enrollment_file)
         return six_step_template_calibration(
             auto_publish=not args.no_publish,
             dry_run_publish=args.dry_run_publish,
             relay_url=args.relay_url,
             enrollment_file=args.enrollment_file,
+            lease=lease,
         )
     except KeyboardInterrupt:
         print()
         log("Stopped by user.")
         return 130
-    except Exception as exc:
-        log(f"FAILED: {exc}")
+    except SharedHandoffUnavailable as exc:
+        log(str(exc))
         return 1
+    except Exception as exc:
+        if args.shared_build:
+            log("Coordinated calibration stopped. Check build identity, helper authorization and reservation status.")
+        else:
+            log(f"FAILED: {exc}")
+        return 1
+    finally:
+        if lease is not None:
+            try:
+                lease.release()
+            except RelayError:
+                log("Release not confirmed. Wait for the server reservation to expire.")
 
 
 if __name__ == "__main__":

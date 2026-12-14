@@ -18,6 +18,7 @@ Item {
     property bool compactHeight: Theme.logical(height) < 720
     property bool showTransferSetup: false
     property bool liveTransfer: false
+    readonly property bool preflight: liveTransfer && !!transferService.preflightState
     readonly property bool transferBusy: transferService.running || cgroupLibraryService.running
     readonly property bool singleVinyl: jsonService.selectedPath.length > 0 && jsonService.explorerSelectionCount <= 1
     readonly property bool canImportSave: cgroupLibraryService.supportsOperation(offlineGame.currentText, "offline_import")
@@ -26,6 +27,16 @@ Item {
         ? "Running game (auto-detect)"
         : offlineGame.currentText + (offlineDestination.visible ? " / " + offlineStore.currentText : "")
             + (canImportSave ? " saves" : " / read only")
+
+    function useGameSaves() {
+        if (transferService.preflightState) {
+            if (transferService.preflightState === "missing") transferService.declineCalibration()
+            else transferService.cancelPreflight()
+            const fh6 = offlineGame.find("FH6")
+            if (fh6 >= 0) offlineGame.currentIndex = fh6
+        }
+        liveTransfer = false
+    }
 
     function reviewTransfer() {
         showTransferSetup = true
@@ -89,6 +100,7 @@ Item {
         if (action === "place" && editorService.studioLaunching) return "Livery Studio is starting."
         if (action === "export") {
             if (state.exportReason) return state.exportReason
+            if (transferService.preflightState) return "Finish or cancel the pending live transfer first."
             if (transferService.running || cgroupLibraryService.running) return "A game transfer is already running."
         }
         return ""
@@ -192,6 +204,7 @@ Item {
             text: actions.availability.reason || actions.availability.exportReason
                   || (editorService.launching ? "The vinyl editor is starting."
                       : editorService.studioLaunching ? "Livery Studio is starting."
+                      : transferService.preflightState ? "Live transfer pending."
                       : transferService.running || cgroupLibraryService.running ? "A game transfer is already running." : "")
             visible: text.length > 0
             textFormat: Text.PlainText
@@ -293,7 +306,7 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: Theme.px(4)
-                    enabled: !root.transferBusy
+                    enabled: !root.transferBusy || !!transferService.preflightState
                     GhostButton {
                         objectName: "TransferModeSaves"
                         Layout.fillWidth: true
@@ -302,7 +315,7 @@ Item {
                         selected: !root.liveTransfer
                         text: "Game saves"
                         toolTipText: "Browse local saves or import a vinyl to a supported save."
-                        onClicked: root.liveTransfer = false
+                        onClicked: root.useGameSaves()
                     }
                     GhostButton {
                         objectName: "TransferModeLive"
@@ -365,6 +378,7 @@ Item {
 
                 ScrollView {
                     id: importSetupScroll
+                    visible: !root.preflight
                     objectName: "OfflineImportSetupScroll"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -383,6 +397,7 @@ Item {
                             Label { text: "Template layers" }
                             KfpsTextField {
                                 id: layerCount
+                                enabled: !transferService.running
                                 Layout.fillWidth: true
                                 dense: root.compactHeight
                                 text: "3000"
@@ -534,6 +549,7 @@ Item {
                         KfpsCheckBox {
                             id: clearUnused
                             visible: root.liveTransfer
+                            enabled: !transferService.running
                             Layout.fillWidth: true
                             text: "Clear Extra Template Layers"
                             checked: true
@@ -589,7 +605,7 @@ Item {
 
                             Text {
                                 Layout.maximumWidth: Theme.px(130)
-                                text: transferService.running ? "Running" : transferService.status
+                                text: transferService.status
                                 color: transferService.running ? Theme.warning : Theme.muted
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.px(9.4)
@@ -643,6 +659,101 @@ Item {
                 }
                 }
 
+                Rectangle {
+                    visible: root.preflight
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    color: Theme.borderSoft
+                }
+                Text {
+                    objectName: "CalibrationStatus"
+                    visible: root.preflight
+                    Layout.fillWidth: true
+                    text: transferService.status
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: Theme.primaryBright
+                    font.family: Theme.fontFamily
+                    font.weight: Font.DemiBold
+                    font.pixelSize: Theme.textSize(18)
+                }
+                Text {
+                    objectName: "CalibrationExplanation"
+                    visible: root.preflight
+                    Layout.fillWidth: true
+                    text: transferService.calibrationOpen ? "Follow the steps in the FH6 Locator Calibrator window."
+                          : transferService.preflightDetail || ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    lineHeight: 1.2
+                    color: Theme.text
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.textSize(15)
+                }
+
+                PrimaryButton {
+                    objectName: "CalibrationAction"
+                    visible: root.preflight && transferService.preflightState === "missing"
+                    Layout.fillWidth: true
+                    minimumWidth: 0
+                    text: "Calibrate and share"
+                    toolTipText: "Start six guided checks and automatically share the calibration for this game version."
+                    onClicked: transferService.calibrationHandoff()
+                }
+
+                RowLayout {
+                    visible: root.preflight
+                    Layout.fillWidth: true
+                    spacing: Theme.px(6)
+
+                    GhostButton {
+                        objectName: "CalibrationWait"
+                        visible: transferService.preflightState === "missing"
+                        Layout.fillWidth: true
+                        minimumWidth: 0
+                        dense: true
+                        text: "Wait"
+                        toolTipText: "Resume this transfer only after approval and an unchanged game and input."
+                        onClicked: transferService.waitForApproval()
+                    }
+                    GhostButton {
+                        objectName: "CalibrationDecline"
+                        visible: transferService.preflightState === "missing"
+                        Layout.fillWidth: true
+                        minimumWidth: 0
+                        dense: true
+                        text: "Cancel"
+                        onClicked: transferService.declineCalibration()
+                    }
+                    GhostButton {
+                        objectName: "CalibrationRetry"
+                        visible: !transferService.calibrationOpen && ["retry", "resume_choice"].includes(transferService.preflightState)
+                        Layout.fillWidth: true
+                        minimumWidth: 0
+                        dense: true
+                        text: transferService.preflightState === "resume_choice" ? "Resume transfer" : "Retry"
+                        toolTipText: "Recheck the original build and transfer inputs."
+                        onClicked: transferService.retryPreflight()
+                    }
+                    GhostButton {
+                        Layout.fillWidth: true
+                        minimumWidth: 0
+                        dense: true
+                        objectName: "CalibrationCancel"
+                        text: transferService.preflightState === "missing" ? "Use Game saves" : "Cancel"
+                        toolTipText: "Cancel the pending live transfer. No offline operation starts automatically."
+                        onClicked: {
+                            if (transferService.preflightState === "missing") root.useGameSaves()
+                            else transferService.cancelPreflight()
+                        }
+                    }
+                }
+
+                Item {
+                    visible: root.preflight
+                    Layout.fillHeight: true
+                }
+
                 PrimaryButton {
                     objectName: "ImportOfflineLibrary"
                     visible: !root.liveTransfer && root.canImportSave
@@ -661,7 +772,7 @@ Item {
                 }
 
                 PrimaryButton {
-                    visible: root.liveTransfer
+                    visible: root.liveTransfer && !transferService.preflightState
                     Layout.fillWidth: true
                     objectName: "LiveImport"
                     text: jsonService.selectedIsGameLibraryItem ? "Already in Library" : (transferService.running ? "Working..." : "Import to game")
@@ -677,7 +788,7 @@ Item {
                     Layout.fillWidth: true
                     minimumWidth: 0
                     objectName: "LiveExport"
-                    visible: root.liveTransfer
+                    visible: root.liveTransfer && !transferService.preflightState
                     text: "Export to file"
                     iconName: "transfer"
                     dense: root.compactHeight

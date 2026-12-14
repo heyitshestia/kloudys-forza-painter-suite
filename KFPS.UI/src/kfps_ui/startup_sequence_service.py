@@ -1,7 +1,6 @@
 """Once-per-process cinematic eligibility and non-blocking startup readiness."""
 from __future__ import annotations
 
-import concurrent.futures
 import time
 import threading
 
@@ -9,7 +8,6 @@ from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtQuick import QQuickImageProvider
 
-from fh6_rtti_registry import refresh_runtime_registry
 from .lifecycle import discard_queued_events
 from .workspace_diagnostics import operation, record
 
@@ -46,22 +44,19 @@ class StartupSequenceService(QObject):
     playbackChanged = Signal()
     mediaEnded = Signal()
     playbackError = Signal(str)
-    _registryResult = Signal(object)
 
     def __init__(self, paths, jsons, runtime, logs, *, enabled=False,
-                 refresh_registry=False, muted=False, theme="ps2", parent=None):
+                 muted=False, theme="ps2", parent=None):
         super().__init__(parent)
         self._paths, self._jsons, self._runtime, self._logs = paths, jsons, runtime, logs
         self._closed = self._claimed = self._started = self._ready = False
         self._ready_elapsed = None
         self._diagnostic = None
-        self._refresh_registry = refresh_registry
         self._forced_muted = self._muted = bool(muted)
         self._player = self._audio = self._sink = None
         self._frame_revision = 0
         self._playing = False
         self.frame_provider = StartupFrameProvider()
-        self._executor = self._future = None
         themes = {"app": (None, "KFPS"), "ps2": ("ps2", "PS2"), "xbox": ("original-xbox", "Xbox")}
         if theme not in themes:
             raise ValueError("Unsupported startup theme")
@@ -84,7 +79,6 @@ class StartupSequenceService(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._check_ready)
-        self._registryResult.connect(self._record_registry_result)
 
     @Property(str, constant=True)
     def source(self): return self._source
@@ -201,31 +195,8 @@ class StartupSequenceService(QObject):
         except Exception as exc:
             record(self._logs, "startup.index", "failed", op=self._diagnostic, error=exc)
             raise
-        if self._refresh_registry:
-            self._executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="startup-registry")
-            self._future = self._executor.submit(refresh_runtime_registry, self._paths.app_root)
-            self._future.add_done_callback(self._emit_registry_result)
         self._timer.start()
         self._check_ready()
-
-    def _emit_registry_result(self, future):
-        if self._closed:
-            return
-        try:
-            result = future.result()
-        except Exception as exc:
-            result = {"result": "error", "error": str(exc)}
-        if not self._closed:
-            self._registryResult.emit(result)
-
-    @Slot(object)
-    def _record_registry_result(self, result):
-        if not self._closed:
-            outcome = {"ok": "completed", "disabled": "deferred", "throttled": "deferred"}.get(result.get("result"), "failed")
-            record(self._logs, "startup.registry", outcome,
-                   op=self._diagnostic, stage="registry")
-            self._logs.append("Startup registry refresh: " + str(result.get("result", "complete")))
 
     @Slot()
     def _check_ready(self):
@@ -259,8 +230,4 @@ class StartupSequenceService(QObject):
         self._closed = True
         self.stop()
         self._timer.stop()
-        if self._future is not None:
-            self._future.cancel()
-        if self._executor is not None:
-            self._executor.shutdown(wait=True, cancel_futures=True)
         discard_queued_events(self)

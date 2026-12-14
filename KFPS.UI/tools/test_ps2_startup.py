@@ -81,6 +81,8 @@ if scenario == "production":
         return original_build_index(self, *args, **kwargs)
     module.JsonService._build_source_index = controlled_index
 if production:
+    # Registry lookups belong to a requested live transfer, never startup.
+    registry_check = patch("kfps_ui.fh6_build_preflight.ApprovalClient.check").start()
     # Keep production loading but avoid contacting public services in a local test.
     version_service = module.VersionService
     announcement_service = module.AnnouncementService
@@ -262,8 +264,7 @@ def install(app, window, controller, community, settings, jsons, args):
                 check(f"/KFPS.UI/assets/themes/{FOLDER}/startup.mp4" in service.source, "uses the packaged movie without a runtime override")
             if production:
                 check(not args.demo, "normal startup is not demo mode")
-                check(service._refresh_registry, "production registry refresh is scheduled")
-                check(service._future is not None, "registry refresh runs on its background executor")
+                check(not registry_check.called, "production startup does not check the calibration registry")
             initial_ready = service.ready
             player = service._player
             audio = service._audio

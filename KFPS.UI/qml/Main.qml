@@ -27,6 +27,15 @@ ApplicationWindow {
     readonly property var workspaceColors: ({background: Theme.backgroundA.toString(), surface: Theme.surface.toString(),
         text: Theme.text.toString(), border: Theme.border.toString(), accent: Theme.primary.toString(),
         accentText: Theme.primaryText.toString(), font: Theme.fontFamily, fontSize: Theme.textSize(13)})
+    Loader {
+        id: calibrationWindow
+        active: !!transferService.calibrationOpen
+        source: "components/FH6CalibrationWindow.qml"
+        onStatusChanged: {
+            if (status === Loader.Error) transferService.cancelPreflight()
+        }
+    }
+
     property string pendingSetting: ""
     function focusPendingSetting() {
         if (pendingSetting && appController.currentPage === "settings" && pageLoader.item

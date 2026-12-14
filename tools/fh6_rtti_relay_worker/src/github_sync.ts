@@ -32,6 +32,7 @@ export async function prepareGithubSyncOutbox(
   profile: unknown,
   profileId: string,
   updatedAt: string,
+  submissionId: string,
 ): Promise<{ fingerprint: string; statement: D1PreparedStatement }> {
   const canonical = JSON.stringify(profile);
   const fingerprint = await sha256Hex(new TextEncoder().encode(canonical));
@@ -40,8 +41,9 @@ export async function prepareGithubSyncOutbox(
     statement: env.DB.prepare(
       `INSERT OR IGNORE INTO github_sync_outbox(
          event_id, registry_fingerprint, profile_id, updated_at, status, created_at
-       ) VALUES (?1, ?2, ?3, ?4, 'pending', ?4)`,
-    ).bind(crypto.randomUUID(), fingerprint, profileId, updatedAt),
+       ) SELECT ?1, ?2, ?3, ?4, 'pending', ?4 WHERE EXISTS
+         (SELECT 1 FROM submissions WHERE submission_id = ?5)`,
+    ).bind(crypto.randomUUID(), fingerprint, profileId, updatedAt, submissionId),
   };
 }
 

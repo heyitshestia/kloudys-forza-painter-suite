@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import json
 from collections import deque
 import threading
@@ -69,6 +70,29 @@ class LogService(QObject):
                 self._diagnostic_chars -= len(self._diagnostic_lines.popleft())
         if self._writer:
             self._writer.append(diagnostic)
+
+    def calibration_event(self, stage, outcome, *, attempt, store, version, step, elapsed_ms):
+        """Retain bounded support metadata, not request payloads or exception text."""
+        if self._closed or stage not in {
+                "import", "export", "identity", "lookup", "wizard", "check", "helper", "transfer", "request"}:
+            return
+        if outcome not in {
+                "started", "cancelled", "declined", "changed", "retry", "waiting", "unknown", "approved",
+                "community", "last_known", "cached_offline", "denied", "unavailable", "in_progress", "source",
+                "mismatch", "invalid", "ambiguous", "setup_failed", "incomplete", "access_denied",
+                "busy", "conflict", "upload_failed", "shared", "duplicate", "already_published",
+                "published", "launch_failed", "accepted", "unverified", "complete", "failed", "restart"}:
+            return
+        if store not in ("steam", "xbox", "unknown") or not re.fullmatch(r"[a-f0-9]{8}", attempt):
+            return
+        if version != "unknown" and not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){3}", version):
+            return
+        if type(step) is not int or not 0 <= step <= 6 or type(elapsed_ms) is not int:
+            return
+        self._retain_diagnostic(
+            f"[{datetime.now().isoformat(timespec='milliseconds')}] FH6 calibration attempt={attempt} "
+            f"store={store} version={version} stage={stage} result={outcome} step={step} "
+            f"elapsed_ms={min(max(0, elapsed_ms), 86400000)}")
 
     def configure_diagnostics(self, version, mode):
         from .workspace_diagnostics import SCHEMA, clean_event

@@ -1,0 +1,371 @@
+"""Public, read-only build approval for a user-requested FH6 live transfer."""
+from __future__ import annotations
+
+import base64
+import errno
+import hashlib
+import json
+import os
+import re
+import socket
+import ssl
+import tempfile
+import time
+from dataclasses import asdict
+from http.client import IncompleteRead
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import psutil
+
+from fh6_rtti_registry import (
+    DEFAULT_RELAY_REMOTE_URL, MAX_REGISTRY_BYTES,
+    normalize_profile, parse_registry_bytes,
+)
+from tools.fh6_rtti_calibrator.fh6_build_identity import Build, FileIdentityReader, SCHEMA, XboxPackage, xbox_package_for
+
+from .fh6_calibration import complete_profile
+
+
+_reader = FileIdentityReader()
+OFFLINE_MAX_AGE = 900
+
+
+class TemporaryOutage(Exception):
+    """Only raised before a usable response from the public endpoint."""
+
+
+class BuildSourceUnavailable(ValueError):
+    """Display-safe failure about the selected installation, not relay availability."""
+
+    def __init__(self, message, *, reason="source", store="unknown"):
+        super().__init__(message)
+        self.reason = reason
+        self.store = store
+
+
+class ApprovalIssue(ValueError):
+    def __init__(self, state):
+        super().__init__(state)
+        self.state = state
+
+
+def _connection_outage(exc):
+    if isinstance(exc, ssl.SSLError):
+        return False
+    return isinstance(exc, (socket.gaierror, TimeoutError, ConnectionError)) or (
+        isinstance(exc, OSError) and exc.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH,
+                                                   10050, 10051, 10065})
+
+
+def running_build(target, cancelled=None):
+    """Only ask for the executable path of the PID already selected by the UI."""
+    if target.adapter.key != "fh6":
+        raise ValueError("Not an FH6 target")
+    try:
+        path = Path(psutil.Process(target.pid).exe())
+    except psutil.AccessDenied:
+        raise BuildSourceUnavailable("Windows did not provide the selected game's executable path. "
+                                    "Use a supported offline transfer instead; no build was verified.",
+                                     reason="access_denied") from None
+    if not path.is_absolute() or path.name.casefold() != target.process_name.casefold():
+        raise ValueError("Selected executable changed")
+    parts = {p.casefold() for p in path.parts}
+    store = "xbox" if parts & {"windowsapps", "xboxgames"} else "steam" if "steamapps" in parts else "unknown"
+    location = "XboxGames installation" if "xboxgames" in parts else (
+        "Steam library installation" if "steamapps" in parts else "selected installation")
+    try:
+        package = xbox_package_for(path)
+        if package is not None:
+            return package
+        if store == "xbox":
+            raise BuildSourceUnavailable(f"The {location} does not match the registered Xbox package. "
+                                         "Check the installation in the Xbox app or use a supported offline transfer.",
+                                         reason="invalid", store=store)
+        build = _reader.read(path, SCHEMA, cancelled)
+        if build.storefront != "steam":
+            raise ValueError("Not the registered FH6 package")
+        return build
+    except BuildSourceUnavailable:
+        raise
+    except PermissionError:
+        raise BuildSourceUnavailable(f"Windows denied read access to the {location}. "
+                                    "KFPS cannot verify its executable fingerprint for live transfer or calibration. "
+                                    "Use a supported offline transfer instead; do not change game permissions.",
+                                     reason="access_denied", store=store) from None
+    except (OSError, ValueError):
+        if cancelled is not None and cancelled.is_set():
+            raise
+        raise BuildSourceUnavailable(f"The {location} could not be verified using its registered storefront "
+                                    "and executable metadata. Check the installation in its store client before "
+                                    "starting a new live transfer, or use a supported offline transfer.",
+                                     reason="invalid", store=store) from None
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def _get(url, etag, limit):
+    # Match the existing KFPS registry reader on both status and registry requests.
+    request = Request(url, method="GET", headers={
+        "Accept": "application/json",
+        "Cache-Control": "no-cache",
+        "User-Agent": "KFPS-RTTI-Updater/1",
+    })
+    if etag:
+        request.add_header("If-None-Match", etag)
+    try:
+        response = build_opener(_NoRedirect()).open(request, timeout=5)
+    except HTTPError as exc:
+        with exc:
+            if exc.code == 304 and etag:
+                return 304, exc.headers.get("ETag", ""), b""
+            if exc.code in (502, 503, 504):
+                raise TemporaryOutage from exc
+            if exc.code in (401, 403):
+                raise ApprovalIssue("denied") from exc
+            raise
+    except URLError as exc:
+        if _connection_outage(exc.reason):
+            raise TemporaryOutage from exc
+        raise
+    except OSError as exc:
+        if _connection_outage(exc):
+            raise TemporaryOutage from exc
+        raise
+    with response:
+        try:
+            data = response.read(limit + 1)
+        except (OSError, IncompleteRead) as exc:
+            raise ApprovalIssue("invalid") from exc
+        if len(data) > limit:
+            raise ApprovalIssue("invalid")
+        return response.status, response.headers.get("ETag", ""), data
+
+
+def _digest(obj, *, sorted_keys=True):
+    data = json.dumps(obj, sort_keys=sorted_keys, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def _write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp:
+            temp.write(content)
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def _validate_status(build, status):
+    if not isinstance(status, dict) or type(status.get("protocol")) is not int or status["protocol"] != 1:
+        raise ApprovalIssue("invalid")
+    if (status.get("build") != asdict(build)
+            or (not isinstance(build, XboxPackage) and type(status["build"]["module_size"]) is not int)):
+        raise ApprovalIssue("mismatch")
+    state = status.get("state")
+    if state == "approved" and isinstance(build, XboxPackage):
+        raise ApprovalIssue("invalid")
+    if state == "in_progress" and type(status.get("expires_at")) is int and status["expires_at"] > 0:
+        return state
+    if state in ("unknown", "ambiguous"):
+        return state
+    if (state not in ("approved", "community") or not re.fullmatch("fh6-[0-9a-f]{20}", status.get("profile_id") or "")
+            or not re.fullmatch("[0-9a-f]{64}", status.get("profile_sha256") or "")):
+        raise ApprovalIssue("invalid")
+    return state
+
+
+def _exact_profile(build, status, raw):
+    p = normalize_profile(raw)
+    if (p["profile_id"] == status["profile_id"] and p["game"] == build.game
+            and p["game_build"] == build.game_build
+            and (isinstance(build, XboxPackage) or p["module_size"] == build.module_size)
+            and _digest(raw) == _digest(p) == status["profile_sha256"]):
+        return p
+    return None
+
+
+class ApprovalClient:
+    def __init__(self, runtime_root, get=_get, *, protect=None, unprotect=None, now=time.time):
+        self.path = runtime_root / "fh6-rtti" / "RTTI.dat"
+        self.get = get
+        self.now = now
+        self.protect = protect or self._protect
+        self.unprotect = unprotect or self._unprotect
+        self.pin = ""
+        self._candidate = None
+
+    @staticmethod
+    def _protect(data):
+        import win32crypt
+        return win32crypt.CryptProtectData(data, "KFPS build approval", b"KFPS:offline-build:1", None, None, 1)
+
+    @staticmethod
+    def _unprotect(data):
+        import win32crypt
+        return win32crypt.CryptUnprotectData(data, b"KFPS:offline-build:1", None, None, 1)[1]
+
+    def _recent_seal(self, record):
+        if not record or type(record.get("accepted_at")) is not int:
+            return False
+        if not 0 <= self.now() - record["accepted_at"] <= OFFLINE_MAX_AGE:
+            return False
+        try:
+            sealed = base64.b64decode(record["seal"], validate=True)
+            payload = {k: v for k, v in record.items() if k != "seal"}
+            return self.unprotect(sealed) == bytes.fromhex(_digest(payload))
+        except Exception:
+            return False
+
+    def _record_path(self, build):
+        return self.path.parent / "accepted" / (_digest(asdict(build)) + ".json")
+
+    def _record(self, build):
+        try:
+            with self._record_path(build).open("rb") as stream:
+                data = stream.read(16385)
+            if len(data) <= 16384:
+                record = json.loads(data)
+                status = record["status"]
+                state = _validate_status(build, status)
+                if state in ("approved", "community") and _exact_profile(build, status, record["profile"]):
+                    if state == "community":
+                        complete_profile(record["profile"], build)
+                    return record
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def has_exact_cache(self, build):
+        return self._record(build) is not None
+
+    def check(self, build):
+        self.pin = ""
+        self._candidate = None
+        if os.environ.get("KFPS_DISABLE_RTTI_UPDATE", "").strip().lower() in {"1", "on", "yes", "true"}:
+            raise ValueError("Registry checks disabled")
+        prior = self._record(build)
+        # Retire offline eligibility before consulting the relay. A crash or
+        # write-protected receipt must not preserve a subsequently rejected grant.
+        if prior:
+            try:
+                self._record_path(build).unlink()
+            except FileNotFoundError:
+                prior = None
+        # The relay hashes the complete status representation for its strong
+        # ETag. Never send a persisted validator detached from that representation.
+        conditional = ""
+        if prior and prior.get("etag") == '"' + _digest(prior["status"], sorted_keys=False) + '"':
+            conditional = prior["etag"]
+        status_url = DEFAULT_RELAY_REMOTE_URL.rsplit("/", 1)[0] + "/builds/status?"
+        try:
+            code, etag, data = self.get(status_url + urlencode(asdict(build)), conditional, 4096)
+            if code in (502, 503, 504):
+                raise TemporaryOutage
+        except TemporaryOutage:
+            if prior:
+                _write(self._record_path(build), json.dumps(prior, ensure_ascii=False).encode("utf-8"))
+            if not self._recent_seal(prior):
+                raise
+            self._pin(prior["status"], prior["profile"])
+            return "last_known"
+        except HTTPError as exc:
+            self._record_path(build).unlink(missing_ok=True)
+            raise ApprovalIssue("denied" if exc.code in (401, 403) else "unavailable") from exc
+        except Exception:
+            self._record_path(build).unlink(missing_ok=True)
+            raise
+        try:
+            return self._online(build, prior, conditional, code, etag, data)
+        except Exception as exc:
+            # A fresh but unusable response is not an outage. Do not retain
+            # an older offline permission after contradictory evidence.
+            self._record_path(build).unlink(missing_ok=True)
+            if isinstance(exc, (ValueError, KeyError, TypeError)) and not isinstance(exc, ApprovalIssue):
+                raise ApprovalIssue("invalid") from exc
+            raise
+
+    def _pin(self, status, profile):
+        self.pin = json.dumps({"build": status["build"], "profile_id": status["profile_id"],
+                               "profile_sha256": status["profile_sha256"], "profile": profile},
+                              ensure_ascii=False, separators=(",", ":"))
+
+    def _online(self, build, prior, conditional, code, etag, data):
+        if code == 304 and conditional and (not etag or etag == conditional):
+            status, etag = prior["status"], conditional
+        elif code == 200:
+            status = json.loads(data.decode("utf-8"))
+            state = _validate_status(build, status)
+            if state == "community":
+                profile = complete_profile(status.get("profile"), build)
+                if not _exact_profile(build, status, profile):
+                    raise ApprovalIssue("mismatch")
+                self._pin(status, profile)
+                # A public suggestion is not trusted registry approval. Only a
+                # completed, locally validated transfer earns outage-cache use.
+                self._candidate = (build, status, profile)
+                if (prior and prior["status"] == status and self._recent_seal(prior)):
+                    _write(self._record_path(build), json.dumps(prior, ensure_ascii=False).encode("utf-8"))
+                return state
+            if state != "approved":
+                self._record_path(build).unlink(missing_ok=True)
+                return state
+        else:
+            if code == 304:
+                raise ApprovalIssue("mismatch")
+            raise ApprovalIssue("denied" if code in (401, 403) else "unavailable")
+
+        profile = self._ensure_profile(build, status, prior)
+        self._remember(build, status, profile, etag)
+        self._pin(status, profile)
+        return "approved"
+
+    def finish_candidate(self, success):
+        candidate, self._candidate = self._candidate, None
+        if not candidate:
+            return
+        if success:
+            self._remember(*candidate, "")
+        else:
+            self._record_path(candidate[0]).unlink(missing_ok=True)
+
+    def _remember(self, build, status, profile, etag):
+        record = {"status": status, "etag": etag, "profile": profile, "accepted_at": int(self.now())}
+        try:
+            record["seal"] = base64.b64encode(self.protect(bytes.fromhex(_digest(record)))).decode("ascii")
+        except Exception:
+            # Online evidence remains valid. No local protection means no offline authority.
+            pass
+        _write(self._record_path(build), json.dumps(record, ensure_ascii=False).encode("utf-8"))
+
+    def _ensure_profile(self, build, status, prior):
+        def read(data):
+            registry = parse_registry_bytes(data)
+            raw = json.loads(data)["profiles"]
+            matching = [p for p in raw if p.get("profile_id") == status["profile_id"]]
+            if len(raw) != len(registry["profiles"]) or len(matching) != 1:
+                return None
+            return _exact_profile(build, status, matching[0])
+
+        try:
+            with self.path.open("rb") as stream:
+                profile = read(stream.read(MAX_REGISTRY_BYTES + 1))
+        except (FileNotFoundError, ValueError):
+            profile = None
+        if not profile and prior:
+            profile = _exact_profile(build, status, prior["profile"])
+        if not profile:
+            code, _, data = self.get(DEFAULT_RELAY_REMOTE_URL, "", MAX_REGISTRY_BYTES)
+            if code != 200:
+                raise ValueError("Registry unavailable")
+            profile = read(data)
+            if not profile:
+                raise ApprovalIssue("mismatch")
+        return profile

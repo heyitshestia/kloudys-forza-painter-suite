@@ -6,8 +6,11 @@
   "workers_dev": true,
   "preview_urls": false,
   "secrets": {
-    "required": ["ADMIN_HMAC_SECRET", "GITHUB_RTTI_SYNC_TOKEN"]
+    "required": ["ADMIN_HMAC_SECRET"]
   },
+  "ratelimits": [
+    { "name": "COMMUNITY_WRITE_LIMITER", "namespace_id": "2026121401", "simple": { "limit": 12, "period": 60 } }
+  ],
   "d1_databases": [
     {
       "binding": "DB",

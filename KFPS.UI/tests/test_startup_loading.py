@@ -22,13 +22,10 @@ class StartupLoadingTests(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             from PySide6.QtCore import QTimer
-            from kfps_ui import startup_sequence_service
 
             def reject_preindex(*args, **kwargs):
                 raise AssertionError("Main window is still gated by synchronous output preparation")
             module.run_startup_output_index = reject_preindex
-            module.refresh_runtime_registry = lambda *_: {"result": "test-offline"}
-            startup_sequence_service.refresh_runtime_registry = module.refresh_runtime_registry
             for name in ("VersionService", "AnnouncementService", "RuntimeService", "CommunityService"):
                 original = getattr(module, name)
                 def offline(*args, _original=original, **kwargs):

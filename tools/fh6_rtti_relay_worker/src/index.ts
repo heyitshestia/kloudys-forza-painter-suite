@@ -1,10 +1,16 @@
+import { communityOperation } from "./community";
 import { authenticateAdmin } from "./admin_auth";
+import {
+  authFailure, buildStatus, callerStatus, CALLER_STATUS, isUuid, leaseOperation,
+  EVICT_BINDINGS, LIVE_LEASE, parseBuild, PUBLISHED_BUILD, REGISTRY_ROWS, RETRY_WINDOW, type Caller,
+} from "./builds";
 import { dispatchPendingGithubSync, prepareGithubSyncOutbox } from "./github_sync";
-import { randomToken, sha256Hex } from "./protocol";
+import { canonicalJson, json, randomToken, sha256Hex } from "./protocol";
 import { MAX_PROFILES, normalizeProfile, normalizeRegistry, REGISTRY_FORMAT, type NormalizedProfile } from "./registry";
 
 interface Env {
   DB: D1Database;
+  COMMUNITY_WRITE_LIMITER: RateLimit;
   ADMIN_HMAC_SECRET: string;
   GITHUB_RTTI_SYNC_TOKEN?: string;
 }
@@ -40,18 +46,6 @@ const MAX_BODY_BYTES = 64 * 1024;
 const SUBMISSION_WINDOW_MINUTES = 30;
 const SUBMISSION_LIMIT = 20;
 
-function json(value: unknown, status = 200, headers: HeadersInit = {}): Response {
-  return new Response(JSON.stringify(value), {
-    status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-      ...headers,
-    },
-  });
-}
-
 async function bodyText(request: Request): Promise<string> {
   const declared = Number(request.headers.get("Content-Length") || 0);
   if (declared > MAX_BODY_BYTES) throw new Error("request body is too large");
@@ -75,15 +69,15 @@ async function tokenHash(value: string): Promise<string> {
 }
 
 async function registryResponse(env: Env, request: Request): Promise<Response> {
-  const result = await env.DB.prepare(
-    "SELECT profile_json FROM profiles ORDER BY updated_at DESC, profile_id ASC LIMIT ?1",
-  ).bind(MAX_PROFILES).all<{ profile_json: string }>();
+  const result = await env.DB.prepare(REGISTRY_ROWS).all<{ profile_json: string }>();
   const state = await env.DB.prepare("SELECT updated_at FROM registry_state WHERE singleton = 1").first<{ updated_at: string }>();
   const profiles = result.results.map((row) => JSON.parse(row.profile_json) as NormalizedProfile);
   const registry = { format: REGISTRY_FORMAT, updated_utc: state?.updated_at || "", profiles };
   const payload = `${JSON.stringify(registry, null, 2)}\n`;
   const etag = `\"${await tokenHash(payload)}\"`;
-  if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
+  // The edge may weaken the registry validator when compressing this response.
+  const cached = request.headers.get("If-None-Match");
+  if (cached === etag || cached === "W/" + etag) return new Response(null, { status: 304, headers: { ETag: etag } });
   return new Response(payload, {
     status: 200,
     headers: {
@@ -169,20 +163,20 @@ async function autoEnroll(env: Env, codeHash: string, deviceId: string): Promise
   return json({ protocol: 1, helper_id: helperId, credential, auto_enrolled: true });
 }
 
-async function authenticatedHelper(env: Env, request: Request, deviceId: unknown): Promise<HelperRow | null> {
+async function authenticatedHelper(env: Env, request: Request, deviceId: unknown): Promise<(HelperRow & Caller) | null> {
   const authorization = request.headers.get("Authorization") || "";
   const match = /^Bearer ([A-Za-z0-9_-]{60,128})$/.exec(authorization);
   if (!match || !validDeviceId(deviceId)) return null;
   const hash = await tokenHash(match[1]);
   return env.DB.prepare(
-    `SELECT helpers.helper_id, helpers.name, helpers.status, helpers.enrollment_expires_at,
+    `SELECT helpers.helper_id, helpers.credential_hash, helpers.name, helpers.status, helpers.enrollment_expires_at,
             helpers.enrollment_used_at, helpers.device_id, helpers.submit_count, helpers.reject_count,
             helpers.last_submit_at, helpers.created_at, helpers.updated_at, helpers.campaign_id,
             auto_enrollment_campaigns.name AS campaign_name
        FROM helpers
        LEFT JOIN auto_enrollment_campaigns ON auto_enrollment_campaigns.campaign_id = helpers.campaign_id
        WHERE helpers.credential_hash = ?1 AND helpers.device_id = ?2`,
-  ).bind(hash, deviceId).first<HelperRow>();
+  ).bind(hash, deviceId).first<HelperRow & Caller>();
 }
 
 async function recordRejection(env: Env, helper: HelperRow, reason: string): Promise<void> {
@@ -195,7 +189,7 @@ async function recordRejection(env: Env, helper: HelperRow, reason: string): Pro
   ]);
 }
 
-async function submitProfile(env: Env, request: Request, context: ExecutionContext): Promise<Response> {
+async function helperWrite(env: Env, request: Request, context: ExecutionContext, path: string): Promise<Response> {
   let body: Record<string, unknown>;
   try {
     body = parseObject(await bodyText(request));
@@ -205,46 +199,103 @@ async function submitProfile(env: Env, request: Request, context: ExecutionConte
   const helper = await authenticatedHelper(env, request, body.device_id);
   if (!helper) return json({ error: "invalid helper credential" }, 401);
   if (helper.status !== "active") return json({ error: "helper access is revoked" }, 403);
+  if (path === "/v1/builds/acquire") return leaseOperation(env.DB, helper, "acquire", body);
+  if (path === "/v1/builds/renew") return leaseOperation(env.DB, helper, "renew", body);
+  if (path === "/v1/builds/release") return leaseOperation(env.DB, helper, "release", body);
   if (body.protocol !== 1) {
     await recordRejection(env, helper, "unsupported protocol");
     return json({ error: "unsupported protocol" }, 400);
   }
-  const recent = await env.DB.prepare(
-    `SELECT COUNT(*) AS count FROM submissions
-     WHERE helper_id = ?1 AND datetime(created_at) >= datetime('now', '-${SUBMISSION_WINDOW_MINUTES} minutes')`,
-  ).bind(helper.helper_id).first<{ count: number }>();
-  if (Number(recent?.count || 0) >= SUBMISSION_LIMIT) return json({ error: "please wait before submitting again" }, 429);
+  if (body.lease_id !== undefined && !isUuid(body.lease_id)) return json({ error: "invalid lease id" }, 400);
+  const leaseId = body.lease_id ?? null;
+  const build = parseBuild(body.build);
+  if ((leaseId !== null && !build) || (leaseId === null && body.build !== undefined)) {
+    return json({ error: "an exact build and lease id must be supplied together" }, 400);
+  }
+  const key = build ? canonicalJson(build) : null;
+  const recentSql = (helperParam: string) => `SELECT COUNT(*) AS count FROM submissions WHERE helper_id = ${helperParam}
+    AND datetime(created_at) >= datetime('now', '-${SUBMISSION_WINDOW_MINUTES} minutes')`;
+  const recent = env.DB.prepare(recentSql("?1")).bind(helper.helper_id);
+  const receipt = env.DB.prepare(`SELECT profile_fingerprint, published_at FROM build_lease_events
+    WHERE lease_id = ?1 AND action = 'submit' AND credential_hash = ?2 AND build_key = ?3
+      AND recorded_at > unixepoch() - ${RETRY_WINDOW}`).bind(leaseId, helper.credential_hash, key);
+  const limited = () => json({ error: "please wait before submitting again" }, 429);
+  const atLimit = Number(await recent.first("count")) >= SUBMISSION_LIMIT;
+  if (atLimit && (!leaseId || !await receipt.first())) return limited();
 
   let profile: NormalizedProfile;
   try {
     profile = await normalizeProfile(body.profile, true);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "invalid profile";
+    if (atLimit) return limited();
     await recordRejection(env, helper, reason);
     return json({ error: reason }, 400);
   }
+  if (build && (profile.game !== build.game || profile.game_build !== build.game_build || profile.module_size !== build.module_size)) {
+    return json({ error: "profile does not match the attested build" }, 400);
+  }
+  const revision = await tokenHash(canonicalJson(profile));
   const now = new Date().toISOString();
-  const sync = await prepareGithubSyncOutbox(env, profile, profile.profile_id, now);
-  const results = await env.DB.batch([
+  const submissionId = crypto.randomUUID();
+  const sync = await prepareGithubSyncOutbox(env, profile, profile.profile_id, now, submissionId);
+  // The accepted audit row is the transaction's admission ticket. All side
+  // effects depend on this unique row; denial/retry cannot publish or enqueue.
+  const ticket = (id: string) => `EXISTS (SELECT 1 FROM submissions WHERE submission_id = ${id})`;
+  const [auth, replay, admission, , , , queuedEvent, , count] = await env.DB.batch<Record<string, unknown>>([
+    callerStatus(env.DB, helper), receipt,
+    env.DB.prepare(`WITH live AS (${LIVE_LEASE})
+      INSERT INTO submissions(submission_id,helper_id,profile_id,accepted,reason,created_at)
+      SELECT ?5,?6,?7,1,'accepted',?8 WHERE (${CALLER_STATUS}) = 'active'
+        AND (${recentSql("?6")}) < ${SUBMISSION_LIMIT}
+        AND NOT EXISTS (SELECT 1 FROM build_profile_bindings WHERE profile_id = ?7 AND profile_sha256 <> ?11)
+        AND (?4 IS NULL OR NOT EXISTS (
+               SELECT 1 FROM profiles WHERE profile_id <> ?7 AND (updated_at > ?8 OR (updated_at = ?8 AND profile_id < ?7))
+               LIMIT 1 OFFSET ${MAX_PROFILES - 1}))
+        AND ((?4 IS NULL AND NOT EXISTS (
+               SELECT 1 FROM build_lease_events e WHERE json_extract(e.build_key,'$.game_build') = ?9
+                 AND json_extract(e.build_key,'$.module_size') = ?10 AND e.expires_at > unixepoch()
+                 AND e.event_id = (SELECT max(n.event_id) FROM build_lease_events n WHERE n.build_key = e.build_key)))
+             OR (EXISTS (SELECT 1 FROM live WHERE lease_id = ?4 AND credential_hash = ?2)
+              AND NOT EXISTS (${PUBLISHED_BUILD})))`)
+      .bind(key, helper.credential_hash, helper.device_id, leaseId, submissionId, helper.helper_id,
+        profile.profile_id, now, profile.game_build, profile.module_size, revision),
     env.DB.prepare(
       `INSERT INTO profiles(profile_id, profile_json, helper_id, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?4)
+       SELECT ?1, ?2, ?3, ?4, ?4 WHERE ${ticket("?5")}
        ON CONFLICT(profile_id) DO UPDATE SET profile_json = excluded.profile_json,
          helper_id = excluded.helper_id, updated_at = excluded.updated_at`,
-    ).bind(profile.profile_id, JSON.stringify(profile), helper.helper_id, now),
+    ).bind(profile.profile_id, JSON.stringify(profile), helper.helper_id, now, submissionId),
     env.DB.prepare(
-      "INSERT INTO submissions(submission_id, helper_id, profile_id, accepted, reason, created_at) VALUES (?1, ?2, ?3, 1, 'accepted', ?4)",
-    ).bind(crypto.randomUUID(), helper.helper_id, profile.profile_id, now),
+      `UPDATE helpers SET submit_count = submit_count + 1, last_submit_at = ?1, updated_at = ?1 WHERE helper_id = ?2 AND ${ticket("?3")}`,
+    ).bind(now, helper.helper_id, submissionId),
     env.DB.prepare(
-      "UPDATE helpers SET submit_count = submit_count + 1, last_submit_at = ?1, updated_at = ?1 WHERE helper_id = ?2",
-    ).bind(now, helper.helper_id),
-    env.DB.prepare(
-      `INSERT INTO registry_state(singleton, updated_at) VALUES (1, ?1)
+      `INSERT INTO registry_state(singleton, updated_at) SELECT 1, ?1 WHERE ${ticket("?2")}
        ON CONFLICT(singleton) DO UPDATE SET updated_at = excluded.updated_at`,
-    ).bind(now),
+    ).bind(now, submissionId),
     sync.statement,
+    env.DB.prepare(`INSERT INTO build_lease_events(build_key,helper_id,credential_hash,action,
+        lease_id,started_at,expires_at,profile_fingerprint,published_at)
+      SELECT ?1,?2,?3,'submit',?4,unixepoch(),0,?5,?6 WHERE ?4 IS NOT NULL AND ${ticket("?7")}`)
+      .bind(key, helper.helper_id, helper.credential_hash,
+        leaseId, sync.fingerprint, now, submissionId),
+    recent,
+    env.DB.prepare(`INSERT INTO build_profile_bindings(build_key,profile_id,profile_sha256,submission_id)
+      SELECT ?1,?2,?3,?4 WHERE ?1 IS NOT NULL AND ${ticket("?4")}`)
+      .bind(key, profile.profile_id, revision, submissionId),
+    env.DB.prepare(`${EVICT_BINDINGS} AND ${ticket("?1")}`).bind(submissionId),
   ]);
-  const queued = results[4].meta.changes === 1;
+  const denied = authFailure(auth);
+  if (denied) return denied;
+  if (!admission.meta.changes) {
+    const saved = replay.results[0];
+    if (saved?.profile_fingerprint === sync.fingerprint) return json({
+      accepted: true, profile_id: profile.profile_id, updated_utc: saved.published_at, github_sync: "unchanged",
+    });
+    if (!saved && Number(count.results[0]?.count) >= SUBMISSION_LIMIT) return limited();
+    return json({ error: "build lease conflict" }, 409);
+  }
+  const queued = queuedEvent.meta.changes === 1;
   if (queued && env.GITHUB_RTTI_SYNC_TOKEN) {
     context.waitUntil(dispatchPendingGithubSync(env));
   }
@@ -434,6 +485,7 @@ async function adminRoute(env: Env, request: Request, path: string): Promise<Res
       `INSERT INTO registry_state(singleton, updated_at) VALUES (1, ?1)
        ON CONFLICT(singleton) DO UPDATE SET updated_at = excluded.updated_at`,
     ).bind(now));
+    statements.push(env.DB.prepare(EVICT_BINDINGS));
     await env.DB.batch(statements);
     return json({ imported: registry.profiles.length, updated_utc: now });
   }
@@ -452,7 +504,25 @@ export default {
         return registryResponse(env, request);
       }
       if (request.method === "POST" && path === "/v1/enroll") return enroll(env, request);
-      if (request.method === "POST" && path === "/v1/submit") return submitProfile(env, request, context);
+      if (request.method === "GET" && path === "/v1/builds/status") return await buildStatus(env.DB, request);
+      const community = /^\/v1\/builds\/community\/(acquire|renew|release|submit)$/.exec(path);
+      if (request.method === "POST" && community) {
+        // Keep cancellation and renewal available even when new claims are throttled.
+        const client = request.headers.get("CF-Connecting-IP") || "unknown";
+        const key = community[1] + ":" + await tokenHash(client);
+        const allowed = await env.COMMUNITY_WRITE_LIMITER.limit({ key });
+        if (!allowed.success) return json({ error: "please wait before retrying" }, 429, { "Retry-After": "60" });
+        let body;
+        try {
+          body = parseObject(await bodyText(request));
+        } catch {
+          return json({ error: "invalid contribution" }, 400);
+        }
+        return await communityOperation(env.DB, community[1], body);
+      }
+      if (request.method === "POST" && ["/v1/submit", "/v1/builds/acquire", "/v1/builds/renew", "/v1/builds/release"].includes(path)) {
+        return await helperWrite(env, request, context, path);
+      }
       if (path.startsWith("/v1/admin/")) return adminRoute(env, request, path);
       return json({ error: "not found" }, 404);
     } catch (error) {
