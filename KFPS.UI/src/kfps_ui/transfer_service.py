@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import file_digest
 from pathlib import Path
 from queue import Empty
 from threading import Event
@@ -44,7 +45,12 @@ def _input_stamp(path):
     if path:
         resolved = Path(path).resolve(strict=True)
         with resolved.open("rb") as stream:
-            return resolved, file_handle_stamp(stream)
+            # A same-size JSON rewrite can preserve all Windows timestamps.
+            stamp = file_handle_stamp(stream)
+            digest = file_digest(stream, "sha256").digest()
+            if file_handle_stamp(stream) != stamp:
+                raise ValueError("Selected input changed while reading")
+            return resolved, stamp, digest
     return None
 
 

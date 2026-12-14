@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from time import time_ns
 
 from fh6_rtti_registry import MIN_MODULE_SIZE, MAX_MODULE_SIZE, is_xbox_package
 
@@ -179,8 +180,8 @@ def _store_version(path):
 
 
 def file_handle_stamp(stream):
-    # Windows st_ctime is not the NTFS change time. Include FileBasicInfo's
-    # change counter/timestamp so size plus a restored mtime cannot reuse a hash.
+    # Windows st_ctime is not the NTFS change time. FileBasicInfo uses
+    # 100 ns ticks since 1601; return Unix nanoseconds for the age check.
     import msvcrt
 
     stat = os.fstat(stream.fileno())
@@ -191,7 +192,7 @@ def file_handle_stamp(stream):
     changed, = struct.unpack_from("<q", basic.raw, 24)
     if not stat.st_ino or not changed:
         raise ValueError("Missing executable file identity")
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, changed
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, (changed - 116444736000000000) * 100
 
 
 def _stream_sha256(stream, cancelled):
@@ -216,13 +217,17 @@ class FileIdentityReader:
             stamp = (path, file_handle_stamp(stream))
             arch, size = _image_metadata(stream)
             store, version = _store_version(path)
-            if self.last and self.last[0] == stamp:
-                digest = self.last[1]
+            # Same-size writes can share a filesystem clock tick even on NTFS.
+            # Never cache a digest made in that window, even for later use.
+            settled = time_ns() - stamp[1][-1] >= 2_000_000_000
+            cached = self.last
+            if settled and cached and cached[0] == stamp:
+                digest = cached[1]
             else:
                 digest = _stream_sha256(stream, cancelled)
             with path.open("rb") as current:
                 if file_handle_stamp(stream) != stamp[1] or file_handle_stamp(current) != stamp[1]:
                     raise ValueError("Executable changed during build verification")
             build = Build("fh6", version, size, store, arch, schema, digest)
-            self.last = stamp, digest
+            self.last = (stamp, digest) if settled else None
             return build

@@ -723,6 +723,7 @@ Item {
                         minimumWidth: 0
                         dense: true
                         text: "Cancel"
+                        toolTipText: "Cancel this transfer without starting calibration or sharing anything."
                         onClicked: transferService.declineCalibration()
                     }
                     GhostButton {

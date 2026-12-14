@@ -2,15 +2,16 @@ import QtQuick 6.7
 import QtQuick.Controls 6.7
 import QtQuick.Layouts 6.7
 import QtQuick.Window 6.7
+import Kfps.Theme 1.0
 
 Window {
     id: wizard
     objectName: "FH6CalibrationWindow"
     title: "KFPS FH6 Locator Calibrator"
-    width: 940
-    height: Math.max(minimumHeight, Math.min(720, Screen.desktopAvailableHeight - 48))
-    minimumWidth: 820
-    minimumHeight: 650
+    width: Theme.px(940)
+    height: Math.max(minimumHeight, Math.min(Theme.px(720), Screen.desktopAvailableHeight - Theme.px(48)))
+    minimumWidth: Theme.px(820)
+    minimumHeight: Theme.px(650)
     visible: true
     modality: Qt.NonModal
     color: "#0d0d12"
@@ -37,33 +38,33 @@ Window {
     readonly property color line: "#3f3049"
     readonly property color ink: "#f7f2f7"
     readonly property color success: "#65d5a3"
-    readonly property bool compact: height < 680 || width < 870
+    readonly property bool compact: height < Theme.px(680) || width < Theme.px(870)
 
     component Copy: Text {
         Layout.fillWidth: true
         renderType: Text.NativeRendering
         font.family: "Segoe UI"
-        font.pixelSize: 14
+        font.pixelSize: Theme.px(14)
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
         color: wizard.ink
     }
     component Heading: Copy {
-        font.pixelSize: 15
+        font.pixelSize: Theme.px(15)
         font.weight: Font.DemiBold
     }
     component Action: Button {
         id: action
         property bool primary: false
         property bool quiet: false
-        horizontalPadding: 15
-        implicitHeight: primary ? 46 : 34
+        horizontalPadding: Theme.px(15)
+        implicitHeight: Theme.px(primary ? 46 : 34)
         hoverEnabled: true
         background: Rectangle {
             color: action.primary ? (action.hovered && action.enabled ? "#ff6b9c" : wizard.accent)
                  : action.hovered && action.enabled ? wizard.line : action.quiet ? wizard.color : wizard.secondary
             opacity: action.enabled ? 1 : 0.55
-            border.width: action.visualFocus ? 2 : 0
+            border.width: Theme.px(action.visualFocus ? 2 : 0)
             border.color: wizard.ink
         }
         contentItem: Text {
@@ -71,7 +72,7 @@ Window {
             color: !action.enabled || action.quiet ? wizard.muted : "white"
             renderType: Text.NativeRendering
             font.family: "Segoe UI"
-            font.pixelSize: action.primary ? 15 : 13
+            font.pixelSize: Theme.px(action.primary ? 15 : 13)
             font.weight: action.primary ? Font.DemiBold : Font.Normal
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
@@ -81,27 +82,27 @@ Window {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.leftMargin: 28
-        anchors.rightMargin: 28
-        anchors.topMargin: wizard.compact ? 14 : 22
-        anchors.bottomMargin: 18
-        spacing: wizard.compact ? 12 : 18
+        anchors.leftMargin: Theme.px(28)
+        anchors.rightMargin: Theme.px(28)
+        anchors.topMargin: Theme.px(wizard.compact ? 14 : 22)
+        anchors.bottomMargin: Theme.px(18)
+        spacing: Theme.px(wizard.compact ? 12 : 18)
         ColumnLayout {
             Layout.fillWidth: true
-            spacing: 8
+            spacing: Theme.px(8)
             RowLayout {
                 Layout.fillWidth: true
-                Heading { text: wizard.title; font.pixelSize: 29 }
+                Heading { text: wizard.title; font.pixelSize: Theme.px(29) }
                 Rectangle {
                     color: "#9f2f59"
-                    implicitHeight: 27
-                    implicitWidth: 94
+                    implicitHeight: Theme.px(27)
+                    implicitWidth: Theme.px(94)
                     Text {
                         anchors.centerIn: parent
                         text: "READ-ONLY"
                         renderType: Text.NativeRendering
                         font.family: "Segoe UI"
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.px(12)
                         font.weight: Font.DemiBold
                         color: "white"
                     }
@@ -114,22 +115,22 @@ Window {
         }
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: statusBand.implicitHeight + 26
+            implicitHeight: statusBand.implicitHeight + Theme.px(26)
             color: wizard.panel
             border.color: wizard.line
             ColumnLayout {
                 id: statusBand
                 anchors.fill: parent
-                anchors.margins: 13
-                anchors.leftMargin: 18
-                spacing: 3
+                anchors.margins: Theme.px(13)
+                anchors.leftMargin: Theme.px(18)
+                spacing: Theme.px(3)
                 Heading {
                     objectName: "WizardStatus"
                     text: wizard.done ? "Finished successfully" : wizard.ready && !wizard.rejected
                           ? transferService.preflightDetail : transferService.status
                 }
                 Copy {
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.px(12)
                     color: wizard.muted
                     text: wizard.adminRequired ? "Windows denied access to FH6. No transfer started."
                           : wizard.done ? "The helper can now be closed." : wizard.failed ? transferService.preflightDetail
@@ -139,7 +140,7 @@ Window {
         }
         RowLayout {
             Layout.fillWidth: true
-            spacing: 5
+            spacing: Theme.px(5)
             Repeater {
                 model: wizard.counts
                 delegate: Rectangle {
@@ -148,19 +149,19 @@ Window {
                     readonly property bool passed: index + 1 < wizard.step || wizard.finishing || (wizard.done && wizard.step === 6)
                     readonly property bool current: !passed && index + 1 === wizard.step
                     Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    implicitHeight: 54
+                    Layout.preferredWidth: Theme.px(1)
+                    implicitHeight: Theme.px(54)
                     color: passed ? wizard.success : current ? wizard.accent : wizard.secondary
                     border.color: passed ? wizard.success : wizard.line
                     Column {
                         anchors.centerIn: parent
-                        spacing: 2
+                        spacing: Theme.px(2)
                         Text {
                             anchors.horizontalCenter: parent.horizontalCenter
                             text: index + 1
                             renderType: Text.NativeRendering
                             font.family: "Segoe UI"
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.px(12)
                             font.weight: Font.DemiBold
                             color: passed ? wizard.color : current ? "white" : wizard.muted
                         }
@@ -169,7 +170,7 @@ Window {
                             text: modelData
                             renderType: Text.NativeRendering
                             font.family: "Consolas"
-                            font.pixelSize: 14
+                            font.pixelSize: Theme.px(14)
                             font.bold: true
                             color: passed ? wizard.color : current ? "white" : wizard.ink
                         }
@@ -180,18 +181,18 @@ Window {
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 16
+            spacing: Theme.px(16)
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredWidth: 510
-                Layout.minimumWidth: 390
+                Layout.preferredWidth: Theme.px(510)
+                Layout.minimumWidth: Theme.px(390)
                 Layout.fillHeight: true
                 color: wizard.panel
                 border.color: wizard.line
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: wizard.compact ? 14 : 20
-                    spacing: wizard.compact ? 6 : 9
+                    anchors.margins: Theme.px(wizard.compact ? 14 : 20)
+                    spacing: Theme.px(wizard.compact ? 6 : 9)
                     Heading {
                         color: wizard.accent
                         text: wizard.adminRequired ? "Windows permissions" : wizard.done ? "Calibration complete" : wizard.failed ? "Calibration stopped"
@@ -199,12 +200,12 @@ Window {
                     }
                     Heading {
                         objectName: "WizardCount"
-                        font.pixelSize: wizard.compact ? 34 : 40
+                        font.pixelSize: Theme.px(wizard.compact ? 34 : 40)
                         text: wizard.adminRequired ? "Access required" : wizard.done ? "Published" : wizard.failed ? "Review" : wizard.finishing ? "Finishing"
                               : wizard.step ? wizard.layers + " layers" : "FH6"
                     }
                     Heading {
-                        font.pixelSize: 16
+                        font.pixelSize: Theme.px(16)
                         text: wizard.adminRequired ? "Run just the calibrator as administrator? Windows may show a User Account Control (UAC) prompt for Python."
                               : wizard.done || wizard.failed ? transferService.preflightDetail
                               : wizard.finishing ? "Creating the privacy-safe profile and checking publication..."
@@ -230,7 +231,7 @@ Window {
                     Action {
                         objectName: "WizardScan"
                         Layout.fillWidth: true
-                        Layout.topMargin: 6
+                        Layout.topMargin: Theme.px(6)
                         primary: true
                         enabled: wizard.ready || wizard.adminRequired
                         text: wizard.adminRequired ? "Run calibrator as administrator"
@@ -244,7 +245,7 @@ Window {
                     }
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: 4
+                        implicitHeight: Theme.px(4)
                         color: wizard.secondary
                         clip: true
                         Rectangle {
@@ -266,17 +267,17 @@ Window {
                 }
             }
             ColumnLayout {
-                Layout.minimumWidth: wizard.compact ? 265 : 310
+                Layout.minimumWidth: Theme.px(wizard.compact ? 265 : 310)
                 Layout.maximumWidth: Layout.minimumWidth
                 Layout.fillHeight: true
-                spacing: 8
+                spacing: Theme.px(8)
                 Heading { text: "Activity" }
                 ScrollView {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.minimumWidth: 0
-                    Layout.preferredWidth: 1
-                    Layout.preferredHeight: 1
+                    Layout.preferredWidth: Theme.px(1)
+                    Layout.preferredHeight: Theme.px(1)
                     contentWidth: availableWidth
                     clip: true
                     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
@@ -286,10 +287,10 @@ Window {
                         readOnly: true
                         textFormat: TextEdit.PlainText
                         wrapMode: TextEdit.Wrap
-                        padding: 10
+                        padding: Theme.px(10)
                         renderType: Text.NativeRendering
                         font.family: "Consolas"
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.px(12)
                         color: "#d9ceda"
                         background: Rectangle { color: "#09090d" }
                         onTextChanged: cursorPosition = length
@@ -299,7 +300,7 @@ Window {
         }
         RowLayout {
             Layout.fillWidth: true
-            spacing: 8
+            spacing: Theme.px(8)
             Action {
                 objectName: "WizardResults"
                 text: "Open results folder"

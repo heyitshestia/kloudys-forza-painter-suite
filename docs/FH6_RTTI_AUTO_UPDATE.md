@@ -143,6 +143,8 @@ existing bridge starts. It identifies the selected running game, not a
 Garage model installation. Steam requires a matching Steam install registration,
 game version, x64 executable image size and full-file SHA-256. Steam hash reuse
 requires unchanged file identity, size, last-write time and Windows change time.
+Only cache a fingerprint once the change time is at least two seconds old.
+Pending imports also check the JSON contents, not just file timestamps.
 
 For Xbox PC, the running game's executable must be directly under the registered
 Microsoft.ForteBaseGame package root. The client checks the Windows registration,

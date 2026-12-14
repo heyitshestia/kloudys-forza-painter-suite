@@ -148,6 +148,7 @@ def _run_window(root, owner, identity):
     log = LogService()
     service = TransferService(None, log, None, calibration_only=True)
     engine = QQmlApplicationEngine()
+    engine.addImportPath(str(root / "KFPS.UI/qml"))
     engine.rootContext().setContextProperty("transferService", service)
     timer = QTimer()
 

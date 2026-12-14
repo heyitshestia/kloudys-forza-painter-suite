@@ -292,17 +292,25 @@ class ApprovalTests(Fixture):
             unpackaged.parent.mkdir(parents=True)
             unpackaged.write_bytes(header)
             meta.return_value.exe.return_value = str(unpackaged)
-            self.assertEqual(running_build(TARGET), expected)
-            self.assertEqual(running_build(TARGET), expected)
-            hashed.assert_called_once()
+            # Exercise both a settled install and multiple writes in one clock tick.
+            with unpackaged.open("rb") as stream:
+                stamp = identity.file_handle_stamp(stream)
+            with patch.object(identity, "time_ns", return_value=stamp[-1] + 3_000_000_000):
+                self.assertEqual(running_build(TARGET), expected)
+                self.assertEqual(running_build(TARGET), expected)
+                hashed.assert_called_once()
             steam.return_value = False
             with self.assertRaises(ValueError):
                 running_build(TARGET)
             steam.return_value = True
             before = unpackaged.stat()
-            header[-1] = 77
-            unpackaged.write_bytes(header)
-            os.utime(unpackaged, ns=(before.st_atime_ns, before.st_mtime_ns))
+            with patch.object(identity, "time_ns", return_value=stamp[-1]), patch.object(
+                    identity, "file_handle_stamp", return_value=stamp):
+                self.assertEqual(running_build(TARGET), expected)
+                header[-1] = 77
+                unpackaged.write_bytes(header)
+                os.utime(unpackaged, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(running_build(TARGET).exe_sha256, hashlib.sha256(header).hexdigest())
             self.assertEqual(running_build(TARGET).exe_sha256, hashlib.sha256(header).hexdigest())
             self.assertNotEqual(running_build(TARGET).exe_sha256, expected.exe_sha256)
             struct.pack_into("<H", header, 132, 0xaa64)
@@ -1082,6 +1090,8 @@ class TransferTests(Fixture):
 
     def test_wait_does_not_resume_after_pid_reuse_build_change_or_input_change(self):
         src = self.root / "original.json"
+        # Force the timestamp collision seen on Windows CI, independent of disk speed.
+        self.enterContext(patch("kfps_ui.transfer_service.file_handle_stamp", return_value=(1, 2, 2, 4, 5)))
         for change in ("pid", "store", "hash", "contents", "selection", "removed"):
             with self.subTest(change=change):
                 src.write_text("{}")
