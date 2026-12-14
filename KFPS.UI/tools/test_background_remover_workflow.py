@@ -114,7 +114,7 @@ def install(app, window, controller, community, settings, jsons, args):
             controller.navigate("tools")
             yield 700
             assert window.grabWindow().save(str(OUT / "tools.png"))
-            click("GhostButton:Open Background Remover")
+            click("GhostButton:Open Remover")
             yield 700
             assert controller.currentPage == "background-remover"
             page = window.findChild(QObject, "BackgroundRemoverPage")

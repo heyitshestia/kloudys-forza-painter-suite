@@ -88,7 +88,7 @@ class EditorService(QObject):
     changed = Signal()
     editorOutputsChanged = Signal()
     launchCompleted = Signal(bool, str, str)
-    previewCompleted = Signal(str, str)
+    previewCompleted = Signal(str, str, int, bool)
     scanCompleted = Signal(int, object, str)
     studioLaunchCompleted = Signal(bool, str)
 
@@ -112,9 +112,15 @@ class EditorService(QObject):
         self._threads: set[threading.Thread] = set()
         self._threads_lock = threading.Lock()
         self._project_model = DictListModel(
-            ["name", "path", "modifiedLabel", "shapeLabel", "shapeCount"]
+            ["name", "path", "modifiedLabel", "shapeLabel", "shapeCount", "previewUrl"]
         )
         self._all_projects: list[dict] = []
+        self._projects_by_path: dict[str, dict] = {}
+        self._visible_indices: dict[str, int] = {}
+        self._recent_only = False
+        self._thumbnail_busy = False
+        self._thumbnail_attempted: set[str] = set()
+        self._project_revision = 0
         self._selected = ""
         self._preview = ""
         self._preview_loading = False
@@ -569,6 +575,17 @@ class EditorService(QObject):
     def previewLoading(self):
         return self._preview_loading
 
+    @Property(bool, notify=changed)
+    def recentOnly(self):
+        return self._recent_only
+
+    @recentOnly.setter
+    def recentOnly(self, value: bool):
+        if self._recent_only != value:
+            self._recent_only = value
+            self._apply_filter()
+            self.changed.emit()
+
     @Property(str, notify=changed)
     def searchText(self):
         return self._search
@@ -661,12 +678,14 @@ class EditorService(QObject):
                     "path": str(path),
                     "modifiedLabel": modified,
                     "shapeLabel": (
-                        f"{shape_count:,} shapes"
+                        f"{shape_count:,} shape{'s' if shape_count != 1 else ''}"
                         if isinstance(shape_count, int)
                         else "Shape count unavailable"
                     ),
                     "shapeCount": shape_count if isinstance(shape_count, int) else -1,
-                    "mtime": stat.st_mtime,
+                    "mtime": stat.st_mtime_ns,
+                    "identity": identity,
+                    "previewUrl": "",
                 }
             )
         rows.sort(key=lambda row: row["mtime"], reverse=True)
@@ -684,10 +703,17 @@ class EditorService(QObject):
         if error:
             self.log.append(f"Could not scan editor projects: {error}", "warning")
             return
+        self._project_revision += 1
+        self._thumbnail_attempted.clear()
+        for row in rows:
+            previous = self._projects_by_path.get(row["path"])
+            if previous and previous["identity"] == row["identity"]:
+                row["previewUrl"] = previous["previewUrl"]
         self._all_projects = rows
+        self._projects_by_path = {row["path"]: row for row in rows}
         self._apply_filter()
-        if self._selected and not any(row["path"] == self._selected for row in rows):
-            self._clear_selection()
+        if self._selected:
+            self.select(self._visible_indices[self._selected])
         self._status = (
             f"{len(rows):,} saved editor project{'s' if len(rows) != 1 else ''} found."
             if rows
@@ -703,19 +729,43 @@ class EditorService(QObject):
         if not row:
             return
         self._selected = str(row["path"])
-        self._preview = ""
-        self._preview_loading = True
+        self._preview = row["previewUrl"]
+        self._preview_loading = not self._preview
         count = int(row.get("shapeCount", -1))
         self._shapes = f"{count:,}" if count >= 0 else "unknown"
         self._modified = str(row.get("modifiedLabel") or "—")
         self._status = f"Selected {row['name']}."
         self.changed.emit()
         self.log.append(f"Selected editor project: {self._selected}")
-        self._start_thread(
-            target=self._preview_worker,
-            args=(self._selected,),
-            name="kfps-editor-preview",
-        )
+        if self._preview_loading:
+            self._start_preview(self._selected, thumbnail=False)
+
+    @Slot(int, int)
+    def previewVisibleProjects(self, first: int, count: int):
+        # One visible row per idle interval. Selection takes priority over scrolling.
+        if self._closed or self._thumbnail_busy or self._preview_loading:
+            return
+        first = max(0, first)
+        for index in range(first, min(self._project_model.rowCount(), first + min(count, 32))):
+            row = self._project_model.row(index)
+            path = row["path"]
+            if row["previewUrl"] or row["shapeCount"] < 0 or path in self._thumbnail_attempted:
+                continue
+            self._thumbnail_attempted.add(path)
+            self._thumbnail_busy = True
+            self._start_preview(path, thumbnail=True)
+            return
+
+    def _start_preview(self, path: str, *, thumbnail: bool):
+        try:
+            self._start_thread(
+                target=self._preview_worker,
+                args=(path, self._project_revision, thumbnail),
+                name="kfps-editor-preview",
+            )
+        except Exception as exc:
+            self.log.append(f"Could not start project preview: {exc}", "warning")
+            self._finish_preview(path, "", self._project_revision, thumbnail)
 
     @Slot()
     def clearSelection(self):
@@ -803,7 +853,7 @@ class EditorService(QObject):
 
     def _apply_filter(self):
         needle = self._search.strip().casefold()
-        rows = self._all_projects
+        rows = self._all_projects[:8] if self._recent_only else self._all_projects
         if needle:
             rows = [
                 row
@@ -811,6 +861,9 @@ class EditorService(QObject):
                 if needle in row["name"].casefold()
                 or needle in row["shapeLabel"].casefold()
             ]
+        self._visible_indices = {row["path"]: index for index, row in enumerate(rows)}
+        if self._selected and self._selected not in self._visible_indices:
+            self._clear_selection()
         self._project_model.replace(
             [
                 {
@@ -821,6 +874,7 @@ class EditorService(QObject):
                         "modifiedLabel",
                         "shapeLabel",
                         "shapeCount",
+                    "previewUrl",
                     )
                 }
                 for row in rows
@@ -834,9 +888,11 @@ class EditorService(QObject):
         self._shapes = "—"
         self._modified = "—"
 
-    def _preview_worker(self, path: str):
+    def _preview_worker(self, path: str, revision=None, thumbnail=False):
+        if revision is None:
+            revision = self._project_revision
         with self._preview_lock:
-            if self._cancel_event.is_set() or path != self._selected:
+            if self._cancel_event.is_set() or (not thumbnail and path != self._selected):
                 return
             try:
                 preview_url = str(self.preview.preview_for_json(path) or "")
@@ -847,11 +903,20 @@ class EditorService(QObject):
                 )
                 preview_url = ""
         if not self._closed:
-            self.previewCompleted.emit(path, preview_url)
+            self.previewCompleted.emit(path, preview_url, revision, thumbnail)
 
-    @Slot(str, str)
-    def _finish_preview(self, path: str, preview_url: str):
-        if self._closed or path != self._selected:
+    @Slot(str, str, int, bool)
+    def _finish_preview(self, path: str, preview_url: str, revision: int, thumbnail: bool):
+        if thumbnail:
+            self._thumbnail_busy = False
+        if self._closed or revision != self._project_revision:
+            return
+        if preview_url and path in self._projects_by_path:
+            self._projects_by_path[path]["previewUrl"] = preview_url
+            index = self._visible_indices.get(path)
+            if index is not None:
+                self._project_model.set_row_value(index, "previewUrl", preview_url)
+        if thumbnail or path != self._selected:
             return
         self._preview_loading = False
         self._preview = preview_url

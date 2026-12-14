@@ -231,6 +231,43 @@ class EditorProjectManagerTests(unittest.TestCase):
             service.openProjects()
             self.assertEqual([str(paths.project_root)], desktop.opened)
 
+    def test_recent_projects_and_visible_thumbnails_follow_file_revisions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            paths.project_root.mkdir(parents=True)
+            for i in range(10):
+                path = paths.project_root / f"Stripes{i}.fabric-project.json"
+                path.write_text('{"shapes": [{}]}', encoding="utf-8")
+                os.utime(path, (1700000000 + i,) * 2)
+            preview = DummyPreview()
+            service = EditorService(paths, preview, DummyDesktop(), DummyLog())
+            self.addCleanup(service.close)
+            self.assertTrue(wait_for(lambda: not service._scan_running))
+            self.assertFalse(preview.requests)
+            service.recentOnly = True
+            self.assertEqual([row["name"] for row in service.projectModel.rows],
+                             [f"Stripes{i}" for i in range(9, 1, -1)])
+            service.previewVisibleProjects(1, 2)
+            self.assertTrue(wait_for(lambda: bool(service.projectModel.row(1)["previewUrl"])))
+            self.assertFalse(service.projectModel.row(0)["previewUrl"])
+            service.select(1)
+            self.assertEqual(service.previewUrl, service.projectModel.row(1)["previewUrl"])
+            self.assertEqual(len(preview.requests), 1)
+            service.searchText = "Stripes0"
+            self.assertFalse(service.selectedPath)
+            self.assertEqual(service.projectModel.rowCount(), 0)
+            service.recentOnly = False
+            self.assertEqual(service.projectModel.rowCount(), 1)
+            service.searchText = ""
+            changed = Path(service.projectModel.row(1)["path"])
+            revision = service._project_revision
+            changed.write_text('{"shapes": [{}, {}]}', encoding="utf-8")
+            service.refresh()
+            self.assertTrue(wait_for(lambda: not service._scan_running))
+            service._finish_preview(str(changed), "stale", revision, True)
+            self.assertEqual(service.projectModel.row(0)["shapeCount"], 2)
+            self.assertFalse(service.projectModel.row(0)["previewUrl"])
+
     def test_reset_tutorial_removes_the_runtime_marker(self):
         with tempfile.TemporaryDirectory() as temporary:
             paths = make_paths(Path(temporary))

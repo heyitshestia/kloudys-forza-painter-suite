@@ -536,14 +536,14 @@ Button {
             Text {
                 id: arrowText
                 width: Theme.px(Theme.chromeMetric("navArrowWidth", 20))
-                text: "›"
+                text: ">"
                 visible: !Theme.terminalMode && !Theme.classicMode && (root.active || root.hovered)
                 color: root.active
                        ? (Theme.angularControlsEnabled ? Theme.primaryText : Theme.primaryButtonText)
                        : Theme.primaryBright
                 opacity: root.active ? 1 : 0.75
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.px(24)
+                font.pixelSize: Theme.px(17)
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
                 anchors.right: parent.right

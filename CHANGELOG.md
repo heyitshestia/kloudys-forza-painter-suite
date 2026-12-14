@@ -1,5 +1,13 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.11
+
+- Pick a vinyl in Outputs and hit Send to game. You'll see what you're importing and where it's going. Pick Game saves or Live game from there.
+- Outputs sometimes highlighted the wrong tab and left some thumbnails blank. Fixed that. New folder and Paste are easier to get to now too.
+- You can see your saved projects at a glance in the Editor tab. Recent shows the last eight you worked on. Hit Resume to get back to your canvas or check for unsaved work.
+- Fixed Settings getting cut off and a few buttons playing hide and seek on smaller screens.
+- KFPS used to say you were up to date before it even checked. It actually waits for an answer now. If the updater can't start, it'll tell you why.
+
 ## 3.2.10
 
 - Switching back and forth between KFPS, the Editor and Livery Studio should feel a lot smoother now.

@@ -129,6 +129,8 @@ SCRIPT = textwrap.dedent(r'''
                 if stage[0] == 0:
                     assert controller.currentPage == "outputs"
                     assert service.sourceIndex == 0
+                    assert find("OutputCategoryTabs").property("currentIndex") == 0
+                    assert [i for i in range(4) if tab(i).property("checked")] == [0]
                     assert find("OutputSearch").property("enabled")
                     choose(0)
                     page = find("OutputsPage")
@@ -345,6 +347,27 @@ SCRIPT = textwrap.dedent(r'''
                         assert reveal.call_count == 2
                         selected.write_bytes(original)
                     assert find("OutputsPage").property("showTransferSetup")
+                    assert find("TransferReview").isVisible()
+                    assert find("TransferVinyl").property("text") == service.selectedName
+                    offline = find("TransferDestination").property("text")
+                    game = find("OfflineLibraryGame")
+                    previous = game.property("currentIndex")
+                    js(game, 'currentIndex = find("FH3")')
+                    assert find("TransferHeading").property("title") == "Saved vinyls"
+                    assert not find("TransferVinyl").isVisible()
+                    assert not find("ImportOfflineLibrary").isVisible()
+                    assert find("ExtractFh3File").isVisible()
+                    js(find("TransferModeLive"), "clicked()")
+                    assert find("TransferVinyl").isVisible()
+                    assert find("TransferHeading").property("title") == "Send to game"
+                    game.setProperty("currentIndex", previous)
+                    assert find("TransferDestination").property("text") != offline
+                    assert not find("OfflineLibraryControls").isVisible()
+                    assert find("LiveImport").isVisible() and find("LiveExport").isVisible()
+                    js(find("TransferModeSaves"), "clicked()")
+                    assert find("TransferDestination").property("text") == offline
+                    assert find("OfflineLibraryControls").isVisible()
+                    assert not find("LiveImport").isVisible() and not find("LiveExport").isVisible()
                     js(find("OutputsPage"), "showTransferSetup = false")
                     service.selectAllExplorerEntries()
                     for action in ("edit", "place", "export", "show"):

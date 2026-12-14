@@ -17,6 +17,23 @@ Item {
     property bool wide: Theme.logical(width) >= (redlineInterface ? 800 : 1120)
     property bool compactHeight: Theme.logical(height) < 720
     property bool showTransferSetup: false
+    property bool liveTransfer: false
+    readonly property bool transferBusy: transferService.running || cgroupLibraryService.running
+    readonly property bool singleVinyl: jsonService.selectedPath.length > 0 && jsonService.explorerSelectionCount <= 1
+    readonly property bool canImportSave: cgroupLibraryService.supportsOperation(offlineGame.currentText, "offline_import")
+    readonly property bool readOnlySave: !liveTransfer && !canImportSave
+    readonly property string destination: liveTransfer
+        ? "Running game (auto-detect)"
+        : offlineGame.currentText + (offlineDestination.visible ? " / " + offlineStore.currentText : "")
+            + (canImportSave ? " saves" : " / read only")
+
+    function reviewTransfer() {
+        showTransferSetup = true
+        importSetupScroll.contentItem.contentY = 0
+        if (liveTransfer) layerCount.forceActiveFocus()
+        else offlineGame.forceActiveFocus()
+    }
+    onLiveTransferChanged: importSetupScroll.contentItem.contentY = 0
     property int fm8CreatorConfirmStep: 1
     property string fm8PendingCreator: ""
     property string fm8PendingCreatorDisplay: ""
@@ -121,7 +138,7 @@ Item {
         else if (action === "show") desktop.revealOutputFile(state.path)
         else if (action === "export") {
             jsonService.selectPath(state.path)
-            showTransferSetup = true
+            root.reviewTransfer()
         }
     }
 
@@ -135,13 +152,13 @@ Item {
         Layout.preferredWidth: 1
         minimumWidth: 0
         dense: true
-        text: ["Edit vinyl", "Place on car", "Export to game", "Show file"][index]
+        text: ["Edit vinyl", "Place on car", "Send to game", "Show file"][index]
         iconName: ["editor", "transfer", "transfer", "folder"][index]
         readonly property string reason: root.artworkActionReason(actionKey, actionOwner.availability)
         enabled: reason.length === 0
         toolTipText: reason || ["Edit this vinyl without changing the original file.",
             "Send this vinyl to Livery Studio for placement on a car.",
-            "Review online or offline transfer settings. Nothing is written until you confirm a transfer.",
+            "Review the selected vinyl and choose a game save or the running game.",
             "Select this JSON in File Explorer."][index]
         onClicked: root.triggerArtworkAction(actionKey, actionOwner.path, actionOwner.selectionCount)
     }
@@ -234,7 +251,7 @@ Item {
             iconName: root.showTransferSetup ? "chevron-left" : "transfer"
             dense: true
             toolTipText: root.showTransferSetup ? "Return to the output gallery." : "Open online and offline transfer controls."
-            onClicked: root.showTransferSetup = !root.showTransferSetup
+            onClicked: { if (root.showTransferSetup) root.showTransferSetup = false; else root.reviewTransfer() }
         }
 
         HoverCard {
@@ -264,9 +281,85 @@ Item {
                     }
 
                     SectionHeading {
+                        objectName: "TransferHeading"
                         Layout.fillWidth: true
-                        title: root.redlineInterface ? "TRANSFER" : "Import / Export"
-                        subtitle: root.redlineInterface ? "" : "Online edits the running game. Offline edits supported local save files."
+                        title: root.readOnlySave ? "Saved vinyls"
+                               : root.showTransferSetup && root.singleVinyl ? "Send to game" : "Import / Export"
+                        subtitle: root.readOnlySave ? "Scan saved vinyls or open a file."
+                                  : root.liveTransfer ? "Uses the open vinyl group in the running game." : "Read or add vinyls in your local saves."
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.px(4)
+                    enabled: !root.transferBusy
+                    GhostButton {
+                        objectName: "TransferModeSaves"
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        dense: true
+                        selected: !root.liveTransfer
+                        text: "Game saves"
+                        toolTipText: "Browse local saves or import a vinyl to a supported save."
+                        onClicked: root.liveTransfer = false
+                    }
+                    GhostButton {
+                        objectName: "TransferModeLive"
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        dense: true
+                        selected: root.liveTransfer
+                        text: "Live game"
+                        toolTipText: "Import or export through the running game's vinyl editor."
+                        onClicked: root.liveTransfer = true
+                    }
+                }
+
+                RowLayout {
+                    objectName: "TransferReview"
+                    Layout.fillWidth: true
+                    spacing: Theme.px(9)
+                    Image {
+                        visible: !root.readOnlySave && root.singleVinyl && source.toString().length > 0
+                        Layout.preferredWidth: Theme.px(root.showTransferSetup && !root.compactHeight ? 94 : 44)
+                        Layout.preferredHeight: Layout.preferredWidth
+                        source: jsonService.previewUrl
+                        asynchronous: true
+                        fillMode: Image.PreserveAspectFit
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.px(2)
+                        Text {
+                            Layout.fillWidth: true
+                            objectName: "TransferVinyl"
+                            visible: !root.readOnlySave
+                            text: root.singleVinyl ? jsonService.selectedName : "Select one vinyl to import"
+                            HoverHandler { id: transferPathHover }
+                            KfpsToolTip {
+                                visible: root.singleVinyl && transferPathHover.hovered
+                                text: jsonService.selectedPath
+                            }
+                            maximumLineCount: 2
+                            wrapMode: Text.Wrap
+                            textFormat: Text.PlainText
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.px(14)
+                            font.weight: Font.DemiBold
+                            color: Theme.text
+                            elide: Text.ElideMiddle
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            objectName: "TransferDestination"
+                            text: root.destination
+                            textFormat: Text.PlainText
+                            color: Theme.primaryBright
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.px(12)
+                            wrapMode: Text.Wrap
+                        }
                     }
                 }
 
@@ -286,6 +379,7 @@ Item {
                             Layout.fillWidth: true
                             spacing: Theme.px(3)
 
+                            visible: root.liveTransfer
                             Label { text: "Template layers" }
                             KfpsTextField {
                                 id: layerCount
@@ -300,241 +394,177 @@ Item {
 
                         GlassPanel {
                             objectName: "OfflineLibraryControls"
+                            visible: !root.liveTransfer
                             Layout.fillWidth: true
-                            Layout.preferredHeight: Theme.px((root.compactHeight ? 184 : 214) + (offlineDestination.visible ? 40 : 0))
+                            Layout.preferredHeight: saveActions.implicitHeight + Theme.px(20)
                             soft: true
                             border.color: cgroupLibraryService.running ? Theme.warning : Theme.borderSoft
 
                             ColumnLayout {
+                                id: saveActions
                                 anchors.fill: parent
                                 anchors.margins: Theme.px(10)
                                 spacing: Theme.px(6)
 
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Theme.px(8)
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.px(8)
 
-                            Label { text: "Offline game" }
-                            KfpsComboBox {
-                                id: offlineGame
-                                objectName: "OfflineLibraryGame"
-                                Layout.fillWidth: true
-                                dense: root.compactHeight
-                                model: cgroupLibraryService.gameTargets
-                                toolTipText: "Choose the game whose local saves you want to scan. FH3 supports export to KFPS only."
+                                    Label { text: "Offline game" }
+                                    KfpsComboBox {
+                                        id: offlineGame
+                                        objectName: "OfflineLibraryGame"
+                                        enabled: !root.transferBusy
+                                        Layout.fillWidth: true
+                                        dense: root.compactHeight
+                                        model: cgroupLibraryService.gameTargets
+                                        toolTipText: "Choose the game whose local saves you want to scan. FH3 supports export to KFPS only."
+                                    }
+                                }
+
+                                RowLayout {
+                                    id: offlineDestination
+                                    visible: offlineGame.currentText === "FH4" || offlineGame.currentText === "FH5"
+                                    Layout.fillWidth: true
+                                    spacing: Theme.px(8)
+
+                                    Label { text: "Import to" }
+                                    KfpsComboBox {
+                                        id: offlineStore
+                                        objectName: "OfflineLibraryStore"
+                                        enabled: !root.transferBusy
+                                        Layout.fillWidth: true
+                                        dense: root.compactHeight
+                                        model: ["Microsoft Store / Xbox", "Steam (Test)"]
+                                        toolTipText: "Choose the save format for importing. Scanning still checks both stores."
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.px(8)
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "Save library"
+                                        color: Theme.primaryBright
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.px(12.4)
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        Layout.maximumWidth: Theme.px(130)
+                                        text: cgroupLibraryService.running ? "Working..." : cgroupLibraryService.status
+                                        color: cgroupLibraryService.running ? Theme.warning : Theme.muted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.px(9.4)
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: cgroupLibraryService.status !== "Ready"
+                                    text: cgroupLibraryService.summary
+                                    color: Theme.muted
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.px(9.4)
+                                    wrapMode: Text.Wrap
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.px(8)
+
+                                    PrimaryButton {
+                                        objectName: "ScanOfflineLibrary"
+                                        Layout.fillWidth: true
+                                        minimumWidth: 0
+                                        text: cgroupLibraryService.running ? "Working..." : "Scan " + offlineGame.currentText + " Saves"
+                                        iconName: "folder"
+                                        dense: root.compactHeight
+                                        toolTipText: "Find all supported vinyl groups in the selected game's local saves and add them to Library in one scan."
+                                        enabled: !cgroupLibraryService.running
+                                        onClicked: cgroupLibraryService.scanSaves(offlineGame.currentText)
+                                    }
+
+                                    GhostButton {
+                                        Layout.preferredWidth: Theme.px(116)
+                                        minimumWidth: 0
+                                        text: "Folder"
+                                        iconName: "folder"
+                                        dense: root.compactHeight
+                                        toolTipText: "Open KFPS's scanned game-library folder in File Explorer."
+                                        onClicked: desktop.openFolder(cgroupLibraryService.libraryFolder)
+                                    }
+                                }
+
+                                RowLayout {
+                                    visible: offlineGame.currentText === "FH3"
+                                    Layout.fillWidth: true
+                                    spacing: Theme.px(8)
+                                    GhostButton {
+                                        objectName: "BrowseFh3Saves"
+                                        Layout.fillWidth: true
+                                        minimumWidth: 0
+                                        text: "Save folder"
+                                        iconName: "folder"
+                                        dense: root.compactHeight
+                                        enabled: !cgroupLibraryService.running
+                                        toolTipText: "Read FH3 vinyls from a WGS save folder or an extracted copy. The folder is remembered after a successful scan; saves are never changed."
+                                        onClicked: cgroupLibraryService.browseFh3Saves()
+                                    }
+                                    GhostButton {
+                                        objectName: "ExtractFh3File"
+                                        Layout.fillWidth: true
+                                        minimumWidth: 0
+                                        text: "Extract file"
+                                        iconName: "folder"
+                                        dense: root.compactHeight
+                                        enabled: !cgroupLibraryService.running
+                                        toolTipText: "Choose an already extracted FH3 C_group file. Keep its matching header alongside it."
+                                        onClicked: cgroupLibraryService.extractFh3File()
+                                    }
+                                }
                             }
                         }
 
-                        RowLayout {
-                            id: offlineDestination
-                            visible: offlineGame.currentText === "FH4" || offlineGame.currentText === "FH5"
+                        KfpsCheckBox {
+                            id: clearUnused
+                            visible: root.liveTransfer
                             Layout.fillWidth: true
-                            spacing: Theme.px(8)
-
-                            Label { text: "Import to" }
-                            KfpsComboBox {
-                                id: offlineStore
-                                objectName: "OfflineLibraryStore"
-                                Layout.fillWidth: true
-                                dense: root.compactHeight
-                                model: ["Microsoft Store / Xbox", "Steam (Test)"]
-                                toolTipText: "Choose the save format for importing. Scanning still checks both stores."
-                            }
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Theme.px(8)
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: cgroupLibraryService.gameTargetHeading
-                                color: Theme.primaryBright
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.px(12.4)
-                                font.weight: Font.DemiBold
-                                elide: Text.ElideRight
-                            }
-
-                            Text {
-                                Layout.maximumWidth: Theme.px(130)
-                                text: cgroupLibraryService.running ? "Scanning" : cgroupLibraryService.status
-                                color: cgroupLibraryService.running ? Theme.warning : Theme.muted
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.px(9.4)
-                                elide: Text.ElideRight
-                            }
+                            text: "Clear Extra Template Layers"
+                            checked: true
+                            dense: true
+                            toolTipText: "After online import, hide placeholder layers that were not replaced by JSON shapes. Leave this on for normal use."
                         }
 
                         Text {
+                            visible: !root.liveTransfer && root.canImportSave
                             Layout.fillWidth: true
-                            text: cgroupLibraryService.summary
+                            text: visible ? cgroupLibraryService.offlineImportHelp(offlineGame.currentText, offlineStore.currentIndex === 1 && offlineDestination.visible ? "steam" : "wgs") : ""
+                            textFormat: Text.PlainText
                             color: Theme.muted
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.px(9.4)
+                            font.pixelSize: Theme.px(12)
                             wrapMode: Text.Wrap
-                            maximumLineCount: 2
-                            elide: Text.ElideRight
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Theme.px(8)
-
-                            PrimaryButton {
-                                objectName: "ScanOfflineLibrary"
-                                Layout.fillWidth: true
-                                minimumWidth: 0
-                                text: cgroupLibraryService.running ? "Working..." : "Scan " + offlineGame.currentText + " Saves"
-                                iconName: "folder"
-                                dense: root.compactHeight
-                                toolTipText: "Find all supported vinyl groups in the selected game's local saves and add them to Library in one scan."
-                                enabled: !cgroupLibraryService.running
-                                onClicked: cgroupLibraryService.scanSaves(offlineGame.currentText)
-                            }
-
-                            GhostButton {
-                                Layout.preferredWidth: Theme.px(116)
-                                minimumWidth: 0
-                                text: "Folder"
-                                iconName: "folder"
-                                dense: root.compactHeight
-                                toolTipText: "Open KFPS's scanned game-library folder in File Explorer."
-                                onClicked: desktop.openFolder(cgroupLibraryService.libraryFolder)
-                            }
-                        }
-
-                        GhostButton {
-                            objectName: "ImportOfflineLibrary"
-                            visible: cgroupLibraryService.supportsOperation(offlineGame.currentText, "offline_import")
-                            Layout.fillWidth: true
-                            minimumWidth: 0
-                            text: cgroupLibraryService.running
-                                  ? "Working..."
-                                  : cgroupLibraryService.offlineImportLabel(offlineGame.currentText, offlineDestination.visible && offlineStore.currentIndex === 1 ? "steam" : "wgs")
-                            iconName: "transfer"
-                            dense: root.compactHeight
-                            toolTipText: cgroupLibraryService.offlineImportHelp(offlineGame.currentText, offlineDestination.visible && offlineStore.currentIndex === 1 ? "steam" : "wgs")
-                            enabled: !cgroupLibraryService.running
-                                     && cgroupLibraryService.supportsOperation(offlineGame.currentText, "offline_import")
-                                     && jsonService.selectedPath.length > 0
-                            onClicked: cgroupLibraryService.createLayerGroupFromSelectedJson(jsonService.selectedPath, offlineGame.currentText, offlineDestination.visible && offlineStore.currentIndex === 1 ? "steam" : "wgs")
-                        }
-
-                        RowLayout {
-                            visible: offlineGame.currentText === "FH3"
-                            Layout.fillWidth: true
-                            spacing: Theme.px(8)
-                            GhostButton {
-                                objectName: "BrowseFh3Saves"
-                                Layout.fillWidth: true
-                                minimumWidth: 0
-                                text: "Save folder"
-                                iconName: "folder"
-                                dense: root.compactHeight
-                                enabled: !cgroupLibraryService.running
-                                toolTipText: "Read FH3 vinyls from a WGS save folder or an extracted copy. The folder is remembered after a successful scan; saves are never changed."
-                                onClicked: cgroupLibraryService.browseFh3Saves()
-                            }
-                            GhostButton {
-                                objectName: "ExtractFh3File"
-                                Layout.fillWidth: true
-                                minimumWidth: 0
-                                text: "Extract file"
-                                iconName: "folder"
-                                dense: root.compactHeight
-                                enabled: !cgroupLibraryService.running
-                                toolTipText: "Choose an already extracted FH3 C_group file. Keep its matching header alongside it."
-                                onClicked: cgroupLibraryService.extractFh3File()
-                            }
-                        }
-                            }
-                        }
-
-                        GridLayout {
-                            Layout.fillWidth: true
-                            columns: 2
-                            columnSpacing: Theme.px(8)
-
-                    GhostButton {
-                        Layout.fillWidth: true
-                        minimumWidth: 0
-                        text: "Add JSON"
-                        iconName: "folder"
-                        dense: root.compactHeight
-                        toolTipText: "Choose a JSON file manually. KFPS detects supported formats and keeps the original file unchanged."
-                        onClicked: jsonService.browseManual()
-                    }
-
-                    GhostButton {
-                        Layout.fillWidth: true
-                        minimumWidth: 0
-                        text: "Refresh Outputs"
-                        iconName: "refresh"
-                        dense: root.compactHeight
-                        toolTipText: "Scan the selected output source again and update the list."
-                        onClicked: jsonService.refresh()
-                    }
-
-                    KfpsCheckBox {
-                        id: clearUnused
-                        Layout.columnSpan: 2
-                        Layout.fillWidth: true
-                        text: "Clear Extra Template Layers"
-                        checked: true
-                        dense: true
-                        toolTipText: "After online import, hide placeholder layers that were not replaced by JSON shapes. Leave this on for normal use."
-                    }
-                        }
-
-                        GlassPanel {
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: Theme.px(root.compactHeight ? 96 : 116)
-                            soft: true
-                            border.color: jsonService.selectedPath.length > 0 ? Theme.borderStrong : Theme.borderSoft
-
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: Theme.px(10)
-                        spacing: Theme.px(5)
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: "Selected JSON"
-                            color: Theme.primaryBright
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.px(11.2)
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
                         }
 
                         Text {
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            text: jsonService.selectedPath || "No vinyl selected"
-                            color: jsonService.selectedPath.length > 0 ? Theme.subtle : Theme.muted
-                            font.family: jsonService.selectedPath.length > 0 ? Theme.monoFamily : Theme.fontFamily
-                            font.pixelSize: Theme.px(9.2)
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 3
-                            elide: Text.ElideMiddle
-                        }
-                    }
-                        }
-
-                        Text {
+                            visible: root.liveTransfer
                             Layout.fillWidth: true
                             text: cgroupLibraryService.capabilitySummary
                             color: Theme.muted
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.px(10.2)
+                            font.pixelSize: Theme.px(12)
                             wrapMode: Text.Wrap
-                            maximumLineCount: 3
-                            elide: Text.ElideRight
                         }
 
                         GlassPanel {
                             Layout.fillWidth: true
+                            visible: root.liveTransfer
                             Layout.preferredHeight: Theme.px(root.compactHeight ? 126 : 166)
                             soft: true
 
@@ -614,41 +644,46 @@ Item {
                 }
 
                 PrimaryButton {
+                    objectName: "ImportOfflineLibrary"
+                    visible: !root.liveTransfer && root.canImportSave
                     Layout.fillWidth: true
-                    text: jsonService.selectedIsGameLibraryItem ? "Already in Game Library" : (transferService.running ? "Working…" : root.redlineInterface ? "Online import" : "Online Import to Running Game")
+                    minimumWidth: 0
+                    text: cgroupLibraryService.running
+                          ? "Working..."
+                          : cgroupLibraryService.offlineImportLabel(offlineGame.currentText, offlineDestination.visible && offlineStore.currentIndex === 1 ? "steam" : "wgs")
+                    iconName: "transfer"
+                    dense: root.compactHeight
+                    toolTipText: cgroupLibraryService.offlineImportHelp(offlineGame.currentText, offlineDestination.visible && offlineStore.currentIndex === 1 ? "steam" : "wgs")
+                    enabled: !cgroupLibraryService.running
+                             && root.canImportSave
+                             && root.singleVinyl && !transferService.running
+                    onClicked: cgroupLibraryService.createLayerGroupFromSelectedJson(jsonService.selectedPath, offlineGame.currentText, offlineDestination.visible && offlineStore.currentIndex === 1 ? "steam" : "wgs")
+                }
+
+                PrimaryButton {
+                    visible: root.liveTransfer
+                    Layout.fillWidth: true
+                    objectName: "LiveImport"
+                    text: jsonService.selectedIsGameLibraryItem ? "Already in Library" : (transferService.running ? "Working..." : "Import to game")
                     iconName: "transfer"
                     toolTipText: jsonService.selectedIsGameLibraryItem
                                  ? "Library items already came from game save files and cannot be imported through live memory from this view."
                                  : "Auto-detect the running supported game and replace the open template layers with the selected JSON."
-                    enabled: !transferService.running && jsonService.selectedPath.length > 0 && !jsonService.selectedIsGameLibraryItem
+                    enabled: !root.transferBusy && root.singleVinyl && !jsonService.selectedIsGameLibraryItem
                     onClicked: transferService.importJson(jsonService.selectedPath, parseInt(layerCount.text) || 0, clearUnused.checked)
                 }
 
-                GridLayout {
+                GhostButton {
                     Layout.fillWidth: true
-                    columns: 2
-                    columnSpacing: Theme.px(8)
-
-                    GhostButton {
-                        Layout.fillWidth: true
-                        minimumWidth: 0
-                        text: root.redlineInterface ? "Output folder" : "Open Output Folder"
-                        iconName: "folder"
-                        dense: root.compactHeight
-                        toolTipText: "Open the main output folder containing generated vinyls, editor exports, and game exports."
-                        onClicked: desktop.openJsonFolders()
-                    }
-
-                    GhostButton {
-                        Layout.fillWidth: true
-                        minimumWidth: 0
-                        text: root.redlineInterface ? "Online export" : "Online Export from Running Game"
-                        iconName: "transfer"
-                        dense: root.compactHeight
-                        toolTipText: "Auto-detect the running supported game, read its open vinyl group, and save it as a KFPS JSON."
-                        enabled: !transferService.running
-                        onClicked: transferService.exportJson(parseInt(layerCount.text) || 0)
-                    }
+                    minimumWidth: 0
+                    objectName: "LiveExport"
+                    visible: root.liveTransfer
+                    text: "Export to file"
+                    iconName: "transfer"
+                    dense: root.compactHeight
+                    toolTipText: "Auto-detect the running supported game, read its open vinyl group, and save it as a KFPS JSON."
+                    enabled: !root.transferBusy
+                    onClicked: transferService.exportJson(parseInt(layerCount.text) || 0)
                 }
             }
         }
@@ -667,17 +702,45 @@ Item {
                 anchors.fill: parent
                 spacing: Theme.px(root.compactHeight ? 8 : 10)
 
-                RowLayout {
+                GridLayout {
                     Layout.fillWidth: true
-                    spacing: Theme.px(8)
+                    columnSpacing: Theme.px(8)
+                    rowSpacing: Theme.px(6)
+                    columns: width >= Theme.px(590) ? 4 : 2
 
-                    SectionHeading {
+                    GhostButton {
                         Layout.fillWidth: true
-                        title: root.redlineInterface ? "LIBRARY" : "Outputs"
+                        minimumWidth: 0
+                        text: "Add JSON"
+                        iconName: "folder"
+                        dense: true
+                        toolTipText: "Add a copy to Game exports without changing the original file."
+                        onClicked: jsonService.browseManual()
+                    }
+
+                    GhostButton {
+                        Layout.fillWidth: true
+                        minimumWidth: 0
+                        text: "Refresh"
+                        iconName: "refresh"
+                        dense: true
+                        toolTipText: "Scan the selected output source again and update the list."
+                        onClicked: jsonService.refresh()
+                    }
+
+                    GhostButton {
+                        Layout.fillWidth: true
+                        minimumWidth: 0
+                        text: "Output folder"
+                        iconName: "folder"
+                        dense: true
+                        toolTipText: "Open the main output folder containing generated vinyls, editor exports, and game exports."
+                        onClicked: desktop.openJsonFolders()
                     }
 
                     GhostButton {
                         id: backupImagesButton
+                        Layout.fillWidth: true
                         Layout.preferredWidth: Math.max(Theme.px(132),
                             Math.ceil(Math.max(backupLabelMetrics.advanceWidth, backupBusyMetrics.advanceWidth))
                             + (reserveSideSlots ? (sideSlotWidth + sideGap) * 2 : 0)
@@ -718,7 +781,13 @@ Item {
                     spacing: 0
                     currentIndex: jsonService.sourceIndex
                     background: Rectangle { color: Theme.backgroundA }
-                    onCountChanged: setCurrentIndex(jsonService.sourceIndex)
+                    // Inserting the last TabButton can advance Qt's selection after countChanged.
+                    function syncSource() {
+                        if (count > jsonService.sourceIndex && currentIndex !== jsonService.sourceIndex)
+                            setCurrentIndex(jsonService.sourceIndex)
+                    }
+                    Component.onCompleted: Qt.callLater(syncSource)
+                    onCountChanged: Qt.callLater(syncSource)
                     Connections {
                         target: jsonService
                         function onChanged() {
@@ -823,7 +892,7 @@ Item {
                                           : root.outputStudioStatusVisible ? editorService.studioStatus
                                           : jsonService.managementStatus.length > 0
                                           ? jsonService.managementStatus
-                                          : (jsonService.thumbnailStatus.length > 0 ? jsonService.thumbnailStatus : (jsonService.indexing ? jsonService.indexStatus : (jsonService.selectedName === "—" ? "Double-click a thumbnail for details." : jsonService.selectedName)))
+                                          : jsonService.thumbnailStatus || (jsonService.indexing ? jsonService.indexStatus : "")
                                     color: Theme.muted
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.px(9.6)
@@ -947,6 +1016,26 @@ Item {
                                     }
                                 }
 
+                                GhostButton {
+                                    objectName: "OutputNewFolder"
+                                    dense: true
+                                    text: "New folder"
+                                    iconName: "folder"
+                                    enabled: jsonService.currentFolder.length > 0
+                                    toolTipText: "Create a folder in the current location."
+                                    onClicked: root.openOutputNameDialog("new-folder", "", jsonService.currentFolder, "")
+                                }
+
+                                GhostButton {
+                                    objectName: "OutputPaste"
+                                    visible: jsonService.clipboardCount > 0
+                                    dense: true
+                                    text: "Paste"
+                                    enabled: jsonService.currentFolder.length > 0
+                                    toolTipText: "Paste the copied or cut items into this folder."
+                                    onClicked: jsonService.pasteIntoCurrentFolder()
+                                }
+
                             }
 
                             RowLayout {
@@ -1000,7 +1089,7 @@ Item {
 
                                 Text {
                                     Layout.maximumWidth: Theme.px(180)
-                                    text: jsonService.explorerSummary
+                                    text: jsonService.explorerSummary.replace(/•/g, "/")
                                     color: Theme.subtle
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.px(9.4)
@@ -1040,11 +1129,32 @@ Item {
                                         contentY = originY + Math.max(0, Math.min(jsonService.explorerScrollY,
                                                                                contentHeight - height))
                                         restoringNavigation = false
+                                        visiblePreviews.restart()
                                     }
+                                    // Wait for scrolling to settle. Request only missing visible tiles,
+                                    // leaving the existing bounded queue and disk cache in charge.
+                                    Timer {
+                                        id: visiblePreviews
+                                        interval: 240
+                                        onTriggered: {
+                                            if (!files.visible || files.moving || jsonService.thumbnailActive
+                                                    || jsonService.navigationConsumer !== "outputs") return
+                                            const first = Math.max(0, Math.floor((files.contentY - files.originY) / files.cellHeight))
+                                            const end = Math.min(files.count, (first + Math.ceil(files.height / files.cellHeight) + 1) * files.columns)
+                                            for (let i = first * files.columns; i < end; i++) {
+                                                const tile = files.itemAtIndex(i)
+                                                if (tile && !tile.isFolder && !tile.previewUrl)
+                                                    jsonService.requestPreview(tile.path)
+                                            }
+                                        }
+                                    }
+                                    onVisibleChanged: if (visible) visiblePreviews.restart()
+                                    onMovementEnded: visiblePreviews.restart()
                                     Component.onCompleted: restoreNavigation()
                                     onHeightChanged: restoreNavigation()
                                     onWidthChanged: restoreNavigation()
                                     onContentYChanged: {
+                                        if (!moving && visible) visiblePreviews.restart()
                                         if (!restoringNavigation && visible && jsonService.navigationConsumer === "outputs")
                                             jsonService.setExplorerScroll(scrollNavigationKey, contentY - originY)
                                     }
@@ -1160,6 +1270,7 @@ Item {
                                                     anchors.fill: parent
                                                     anchors.margins: Theme.px(5)
                                                     visible: !fileCard.isFolder
+                                                    id: tilePreview
                                                     source: fileCard.previewUrl
                                                     fillMode: Image.PreserveAspectFit
                                                     asynchronous: true
@@ -1168,11 +1279,11 @@ Item {
                                                 }
 
                                                 EmptyState {
-                                                    visible: !fileCard.isFolder && !fileCard.previewUrl
+                                                    visible: !fileCard.isFolder && (!fileCard.previewUrl || tilePreview.status === Image.Error)
                                                     anchors.centerIn: parent
                                                     iconName: "json"
                                                     title: ""
-                                                    message: "No preview"
+                                                    message: jsonService.thumbnailActive ? "Loading..." : "No preview"
                                                 }
 
                                                 Item {
@@ -1254,7 +1365,7 @@ Item {
 
                                             Text {
                                                 width: parent.width
-                                                text: fileCard.detailText
+                                                text: fileCard.detailText.replace(/•/g, "/")
                                                 color: Theme.classicMode && fileCard.activeTile ? Theme.primaryText : Theme.subtle
                                                 font.family: Theme.fontFamily
                                                 font.pixelSize: Theme.px(9.2)
@@ -1326,7 +1437,7 @@ Item {
                                                 }
                                                 jsonService.selectExplorerEntry(fileCard.index, false, false)
                                                 root.infoCardName = fileCard.displayName
-                                                root.infoCardDetail = fileCard.detailText
+                                                root.infoCardDetail = fileCard.detailText.replace(/•/g, "/")
                                                 root.infoCardFolder = fileCard.folder
                                                 root.infoCardPath = fileCard.path
                                                 root.infoCardPreview = fileCard.previewUrl
@@ -1380,8 +1491,8 @@ Item {
                                     message: jsonService.currentSourceIndexing
                                              ? "Scanning this source in the background. Cached results will appear automatically."
                                              : (jsonService.searchQuery.length > 0
-                                             ? "No vinyl name in this source matches the search."
-                                             : "Right-click here to create a folder or paste copied items.")
+                                             ? "Try a shorter name or clear the search."
+                                             : "Add JSON puts a copy in Game exports.")
                                 }
                             }
 
@@ -1394,7 +1505,7 @@ Item {
                             GlassPanel {
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: Theme.px(root.compactHeight ? 68 : 80)
-                                visible: root.wide || !root.compactHeight
+                                visible: !root.compactHeight && (!root.wide || jsonService.explorerSelectionCount > 1 || (jsonService.explorerSelectionCount === 1 && !root.singleVinyl))
                                 soft: true
 
                                 ColumnLayout {
@@ -1426,7 +1537,7 @@ Item {
                                                  ? "Double-click the selected folder to open it. Right-click for folder actions."
                                                  : (jsonService.selectedName === "—"
                                                  ? jsonService.currentFolder
-                                                 : "Layers: " + jsonService.selectedLayers + "  •  Folder: " + jsonService.selectedFolder))
+                                                 : "Layers: " + jsonService.selectedLayers + "  /  Folder: " + jsonService.selectedFolder))
                                         color: Theme.subtle
                                         font.family: Theme.monoFamily
                                         font.pixelSize: Theme.px(9.0)

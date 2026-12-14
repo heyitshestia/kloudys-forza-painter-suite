@@ -344,6 +344,8 @@ Item {
             delegate: NavButton {
                 required property var modelData
                 width: ListView.view.width
+                height: Math.min(implicitHeight, Math.max(Theme.px(compact ? 38 : 34),
+                    Math.floor((navList.height - navList.spacing * (navList.count - 1)) / Math.max(1, navList.count))))
                 text: modelData.label
                 iconName: modelData.icon
                 compact: root.compact

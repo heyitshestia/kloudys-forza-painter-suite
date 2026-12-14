@@ -9,6 +9,7 @@ Item {
     objectName: "QuickActionRow:" + root.title
 
     property string iconName: "images"
+    property url thumbnailUrl: ""
     property string title: "Action"
     property string subtitle: ""
     property string toolTipText: ""
@@ -62,6 +63,7 @@ Item {
     }
 
     Icon {
+        visible: thumbnail.status !== Image.Ready
         name: root.iconName
         iconSize: Theme.px(root.dense ? 17 : 21)
         iconOpacity: hover.hovered ? 1 : 0.82
@@ -71,10 +73,23 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
     }
 
+    Image {
+        id: thumbnail
+        anchors.left: parent.left
+        anchors.leftMargin: Theme.px(2)
+        anchors.verticalCenter: parent.verticalCenter
+        width: Theme.px(root.dense ? 30 : 40)
+        height: width
+        sourceSize: Qt.size(96, 96)
+        source: root.thumbnailUrl
+        fillMode: Image.PreserveAspectFit
+        asynchronous: true
+    }
+
     Column {
         id: rowText
         anchors.left: parent.left
-        anchors.leftMargin: Theme.px(root.dense ? 29 : 36)
+        anchors.leftMargin: thumbnail.status === Image.Ready ? thumbnail.width + Theme.px(8) : Theme.px(root.dense ? 29 : 36)
         anchors.right: arrow.left
         anchors.rightMargin: Theme.px(root.dense ? 6 : 9)
         anchors.verticalCenter: parent.verticalCenter

@@ -42,9 +42,11 @@ Item {
                 onTextChanged: helpService.search(text)
             }
 
-            RowLayout {
+            GridLayout {
                 Layout.fillWidth: true
-                spacing: Theme.px(7)
+                columns: width < Theme.px(330) ? 1 : 2
+                columnSpacing: Theme.px(7)
+                rowSpacing: Theme.px(7)
                 PrimaryButton {
                     Layout.fillWidth: true
                     dense: true
@@ -225,7 +227,7 @@ Item {
             SectionHeading {
                 Layout.fillWidth: true
                 title: "Topics"
-                subtitle: "Pick a guide, then follow the right pane."
+                subtitle: root.wide ? "Pick a guide to read on the right." : "Pick a guide to read below."
             }
 
             FastListView {
@@ -675,7 +677,7 @@ Item {
 
                 HoverCard {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: root.medium ? Theme.px(315) : Theme.px(380)
+                    Layout.preferredHeight: root.medium ? Theme.px(440) : Theme.px(475)
                     padding: Theme.px(15)
                     Loader { anchors.fill: parent; sourceComponent: searchAndCategories }
                 }

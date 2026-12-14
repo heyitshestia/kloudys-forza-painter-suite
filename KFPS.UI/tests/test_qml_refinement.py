@@ -203,7 +203,7 @@ class QmlRefinementTests(unittest.TestCase):
         self.assertIn('model: ["Microsoft Store / Xbox", "Steam (Test)"]', outputs)
         self.assertIn('cgroupLibraryService.supportsOperation(offlineGame.currentText, "offline_import")', outputs)
         self.assertIn("text: cgroupLibraryService.capabilitySummary", outputs)
-        self.assertIn('"Online Import to Running Game"', outputs)
+        self.assertIn('objectName: "LiveImport"', outputs)
         self.assertIn("transferService.importJson(jsonService.selectedPath", outputs)
         self.assertNotIn("transferService.importJson(offlineGame.currentText", outputs)
         self.assertNotIn("game.currentText", outputs)
@@ -408,13 +408,16 @@ class QmlRefinementTests(unittest.TestCase):
         self.assertIn('text: "2x Mode"', generate)
         self.assertIn("columns: 2", generate)
 
-    def test_output_folder_and_live_transfer_actions_stay_pinned(self):
+    def test_file_actions_stay_with_gallery_and_transfers_stay_pinned(self):
         outputs = self.read("pages/JsonPage.qml")
-        scroll_end = outputs.index('"Online Import to Running Game"')
+        scroll_end = outputs.index('objectName: "LiveImport"')
         self.assertIn("id: importSetupScroll", outputs[:scroll_end])
-        self.assertIn('text: root.redlineInterface ? "Output folder" : "Open Output Folder"', outputs[scroll_end:])
-        self.assertIn("onClicked: desktop.openJsonFolders()", outputs[scroll_end:])
-        self.assertIn('text: root.redlineInterface ? "Online export" : "Online Export from Running Game"', outputs[scroll_end:])
+        gallery = outputs.index("id: browseOutputsCard")
+        for action in ("desktop.openJsonFolders()", "jsonService.browseManual()", "jsonService.refresh()"):
+            self.assertIn("onClicked: " + action, outputs[gallery:])
+        self.assertIn('objectName: "ImportOfflineLibrary"', outputs[outputs.index("id: importSetupScroll"):scroll_end])
+        self.assertIn('objectName: "LiveExport"', outputs[scroll_end:gallery])
+        self.assertIn('text: "Export to file"', outputs[scroll_end:])
         self.assertIn("onClicked: transferService.exportJson", outputs[scroll_end:])
 
     def test_outputs_use_explorer_style_selection_and_confirmed_mixed_deletion(self):

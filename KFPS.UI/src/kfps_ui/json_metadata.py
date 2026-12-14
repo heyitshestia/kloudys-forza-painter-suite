@@ -177,9 +177,10 @@ def metadata_count(metadata: dict, path: str | Path) -> int:
 
 def count_detail_text(layers: int, metadata: dict) -> str:
     game = str(metadata.get("target_game") or metadata.get("game") or "").strip().lower()
+    count = int(layers)
     if game in {"fm", "fm8"}:
-        return f"FM8  •  {int(layers)} shapes"
-    return f"{int(layers)} layers"
+        return f"FM8  •  {count} shape{'s' if count != 1 else ''}"
+    return f"{count} layer{'s' if count != 1 else ''}"
 
 
 def display_name_for_json(path: str | Path, metadata: dict | None = None) -> str:

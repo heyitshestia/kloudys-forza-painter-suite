@@ -39,7 +39,8 @@ class VersionService(QObject):
             self._local = version_file.read_text(encoding="utf-8").strip() or "unknown"
         except Exception:
             self._local = "unknown"
-        self._latest = self._local
+        self._latest = ""
+        self._attempted = False
         self._available = False
         self._checking = False
         self._check_succeeded = False
@@ -68,6 +69,8 @@ class VersionService(QObject):
     @Property(bool, notify=changed)
     def checkSucceeded(self): return self._check_succeeded
     @Property(bool, notify=changed)
+    def checkFailed(self): return self._attempted and not self._checking and not self._check_succeeded
+    @Property(bool, notify=changed)
     def blinkOn(self): return self._blink
     @Property(str, notify=changed)
     def displayText(self): return f"v{self._local}"
@@ -76,6 +79,7 @@ class VersionService(QObject):
     def checkNow(self):
         if self._closed or self._checking:
             return
+        self._attempted = True
         self._checking = True
         self._check_status = "Checking GitHub for updates..."
         self.changed.emit()

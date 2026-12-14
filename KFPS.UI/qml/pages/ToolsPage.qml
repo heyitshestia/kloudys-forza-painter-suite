@@ -48,7 +48,7 @@ Item {
                     description: "Anime, illustration and flat-colour logo cutouts. Transparent PNG output."
                     toolTipText: "Open the local background remover. Images stay on this computer."
                     iconName: "cutout"
-                    buttonText: "Open Background Remover"
+                    buttonText: "Open Remover"
                     onAction: appController.navigate("background-remover")
                 }
 

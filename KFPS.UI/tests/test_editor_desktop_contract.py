@@ -49,6 +49,7 @@ class EditorDesktopContractTests(unittest.TestCase):
             spawn.assert_not_called()
             quit_app.assert_not_called()
             self.assertIn("Close the KFPS Editor", log.append.call_args.args[0])
+        self.assertEqual(service.launchError, log.append.call_args.args[0])
 
     @unittest.skipUnless(os.name == "nt", "Windows updater lock contract")
     def test_guard_excludes_updater_and_releases_without_deleting_state(self):

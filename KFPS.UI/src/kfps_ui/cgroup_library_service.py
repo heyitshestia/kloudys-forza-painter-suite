@@ -137,18 +137,9 @@ class CGroupLibraryService(QObject):
             for adapter in iter_adapters()
             if adapter.supports("live_import") and adapter.supports("live_export")
         )
-        offline_imports = ", ".join(
-            adapter.short_label for adapter in iter_adapters() if adapter.supports("offline_import")
-        )
-        offline_exports = ", ".join(
-            adapter.short_label for adapter in iter_adapters()
-            if adapter.supports("offline_export")
-        )
         return (
-            f"Online import/export auto-detects {live_games} when exactly one supported game is running. "
-            f"{offline_imports} also support offline import; {offline_exports} support offline save-library scanning. "
-            "FH4/FH5 offer Microsoft Store/Xbox WGS and Steam destinations. Steam and FH5 WGS imports are test paths. "
-            "FH3 reads local WGS saves and extracted vinyl files into KFPS; it does not support import back into the game."
+            f"Run just one game: {live_games}. Import replaces the open template layers. "
+            "Export saves the open group as a JSON in Game exports."
         )
 
     @Slot(str, str, result=bool)

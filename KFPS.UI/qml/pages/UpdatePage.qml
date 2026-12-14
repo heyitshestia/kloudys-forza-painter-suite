@@ -9,9 +9,8 @@ Item {
     anchors.fill: parent
 
     readonly property bool hasUpdate: versionService.updateAvailable
-    readonly property string latestLabel: versionService.latestVersion && versionService.latestVersion.length > 0
-                                         ? versionService.latestVersion
-                                         : "checking"
+    readonly property bool confirmed: versionService.checkSucceeded && !versionService.checking
+    readonly property string latestLabel: versionService.latestVersion
     readonly property bool headerAlignmentAvailable: Theme.logical(width) >= 900 && updateCard.width > 0
     readonly property bool sideBySide: Theme.logical(updateCard.width) >= 980
     readonly property real headerSourceCenterX: pageColumn.x + updateCard.x + updateCard.width * 0.28
@@ -43,7 +42,7 @@ Item {
                                            Theme.px(440),
                                            Math.min(scroll.availableWidth - Theme.px(40), Theme.px(1180)))
                 Layout.minimumWidth: Math.min(scroll.availableWidth - Theme.px(28), Theme.px(380))
-                Layout.minimumHeight: Theme.px(root.sideBySide ? 560 : 760)
+                Layout.minimumHeight: Theme.px(root.sideBySide ? 530 : 660)
                 strong: true
                 padding: Theme.px(24)
 
@@ -67,7 +66,13 @@ Item {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Update KFPS"
+                                objectName: "ChannelStatus"
+                                text: updateService.launchError ? "Update couldn't start"
+                                      : versionService.checking ? "Checking for updates..."
+                                      : versionService.checkFailed ? "Couldn't check for updates"
+                                      : !root.confirmed ? "Update KFPS"
+                                      : root.hasUpdate ? "Update available" : "You're up to date"
+                                wrapMode: Text.Wrap
                                 color: Theme.text
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.px(30)
@@ -76,14 +81,13 @@ Item {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: versionService.checking
-                                      ? "Checking GitHub for the latest KFPS version."
-                                      : root.hasUpdate
-                                      ? "A newer version is available. Update from here and KFPS will reopen when the updater finishes."
-                                      : versionService.checkSucceeded
-                                      ? "KFPS is using the latest version reported by GitHub."
-                                      : "KFPS has not confirmed the latest GitHub version yet."
-                                color: root.hasUpdate ? Theme.warning : Theme.muted
+                                objectName: "UpdateFeedback"
+                                text: updateService.launchError || (versionService.checkFailed
+                                      ? (root.latestLabel ? "Showing the last successful check. You can retry now." : "Check your connection and try again.")
+                                      : root.confirmed && root.hasUpdate
+                                      ? "KFPS will close while the updater downloads and installs the update."
+                                      : "KFPS checks for updates automatically every 5 minutes.")
+                                color: updateService.launchError ? Theme.danger : Theme.muted
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.px(13)
                                 wrapMode: Text.Wrap
@@ -110,57 +114,6 @@ Item {
                             Layout.preferredWidth: root.sideBySide ? Theme.px(650) : -1
                             spacing: Theme.px(14)
 
-                            GlassPanel {
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: Theme.px(72)
-                                soft: true
-
-                                RowLayout {
-                                    anchors.fill: parent
-                                    anchors.margins: Theme.px(16)
-                                    spacing: Theme.px(12)
-
-                                    Rectangle {
-                                        Layout.preferredWidth: Theme.px(12)
-                                        Layout.preferredHeight: Theme.px(12)
-                                        radius: Theme.corner(width / 2)
-                                        color: root.hasUpdate
-                                               ? Theme.danger
-                                               : (versionService.checkSucceeded ? Theme.success : Theme.muted)
-                                        opacity: root.hasUpdate ? (versionService.blinkOn ? 1.0 : 0.36) : 1.0
-
-                                        Behavior on opacity {
-                                            enabled: !Theme.reducedMotion
-                                            NumberAnimation { duration: 180 }
-                                        }
-                                    }
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        text: versionService.checking
-                                              ? "Checking for updates..."
-                                              : root.hasUpdate
-                                              ? "Update available: v" + versionService.localVersion + " -> v" + root.latestLabel
-                                              : versionService.checkSucceeded
-                                              ? "No update available right now."
-                                              : "Update status has not been confirmed."
-                                        color: Theme.text
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: Theme.px(15)
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Text {
-                                        text: versionService.checking ? "checking..." : "automatic check every 5 minutes"
-                                        color: Theme.muted
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: Theme.px(11)
-                                        visible: Theme.logical(updateCard.width) >= 680
-                                    }
-                                }
-                            }
-
                             GridLayout {
                                 Layout.fillWidth: true
                                 columns: Theme.logical(updateCard.width) >= 700 ? 2 : 1
@@ -169,7 +122,7 @@ Item {
 
                                 GlassPanel {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: Theme.px(150)
+                                    Layout.preferredHeight: Theme.px(118)
                                     soft: true
 
                                     ColumnLayout {
@@ -178,7 +131,7 @@ Item {
                                         spacing: Theme.px(8)
 
                                         Text {
-                                            text: "Current version"
+                                            text: "Installed"
                                             color: Theme.muted
                                             font.family: Theme.fontFamily
                                             font.pixelSize: Theme.px(12)
@@ -195,21 +148,12 @@ Item {
                                             font.weight: Font.DemiBold
                                             elide: Text.ElideRight
                                         }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: "Installed locally"
-                                            color: Theme.muted
-                                            font.family: Theme.fontFamily
-                                            font.pixelSize: Theme.px(12)
-                                            elide: Text.ElideRight
-                                        }
                                     }
                                 }
 
                                 GlassPanel {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: Theme.px(150)
+                                    Layout.preferredHeight: Theme.px(118)
                                     soft: !root.hasUpdate
                                     strong: root.hasUpdate
                                     glow: root.hasUpdate
@@ -220,7 +164,8 @@ Item {
                                         spacing: Theme.px(8)
 
                                         Text {
-                                            text: root.hasUpdate ? "New version" : "Latest version"
+                                            text: versionService.checkFailed && root.latestLabel ? "Last confirmed"
+                                                  : root.confirmed && root.hasUpdate ? "New version" : "Latest version"
                                             color: root.hasUpdate ? Theme.warning : Theme.muted
                                             font.family: Theme.fontFamily
                                             font.pixelSize: Theme.px(12)
@@ -230,11 +175,14 @@ Item {
 
                                         Text {
                                             Layout.fillWidth: true
-                                            text: "v" + root.latestLabel
-                                            color: root.hasUpdate ? Theme.danger : Theme.success
-                                            opacity: root.hasUpdate ? (versionService.blinkOn ? 1.0 : 0.72) : 1.0
+                                            objectName: "ChannelVersion"
+                                            text: versionService.checking ? "..."
+                                                  : root.latestLabel ? "v" + root.latestLabel
+                                                  : versionService.checkFailed ? "Unavailable" : "Not checked"
+                                            color: !root.confirmed ? Theme.muted : (root.hasUpdate ? Theme.warning : Theme.success)
+                                            opacity: root.confirmed && root.hasUpdate ? (versionService.blinkOn ? 1.0 : 0.72) : 1.0
                                             font.family: Theme.fontFamily
-                                            font.pixelSize: Theme.px(38)
+                                            font.pixelSize: Theme.px(root.latestLabel && !versionService.checking ? 38 : 25)
                                             font.weight: Font.DemiBold
                                             elide: Text.ElideRight
 
@@ -243,17 +191,6 @@ Item {
                                                 NumberAnimation { duration: 180 }
                                             }
                                         }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: versionService.checking
-                                                  ? "Checking GitHub..."
-                                                  : versionService.checkStatus
-                                            color: Theme.muted
-                                            font.family: Theme.fontFamily
-                                            font.pixelSize: Theme.px(12)
-                                            elide: Text.ElideRight
-                                        }
                                     }
                                 }
                             }
@@ -261,7 +198,7 @@ Item {
                             PrimaryButton {
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: Theme.px(78)
-                                text: root.hasUpdate ? "Update to v" + root.latestLabel : "Run Updater"
+                                text: root.confirmed && root.hasUpdate ? "Update to v" + root.latestLabel : "Run Updater"
                                 iconName: "update"
                                 textPixelSize: Theme.px(18)
                                 toolTipText: root.hasUpdate
@@ -276,7 +213,7 @@ Item {
 
                                 GhostButton {
                                     Layout.preferredWidth: Theme.px(190)
-                                    text: versionService.checking ? "Checking..." : "Check Now"
+                                    text: versionService.checkFailed ? "Retry check" : "Check Now"
                                     iconName: "refresh"
                                     toolTipText: "Check GitHub again for a newer KFPS version."
                                     enabled: !versionService.checking
@@ -285,7 +222,7 @@ Item {
 
                                 Text {
                                     Layout.fillWidth: true
-                                    text: "Generated images, editor projects, JSON outputs, Python, dependencies, runtime data, and unlock keys are preserved."
+                                    text: "Your projects, images, vinyls and settings stay in place."
                                     color: Theme.muted
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.px(11.5)
@@ -374,7 +311,7 @@ Item {
                                                     text: version
                                                     color: Theme.success
                                                     font.family: Theme.monoFamily
-                                                    font.pixelSize: Theme.px(10.2)
+                                                    font.pixelSize: Theme.px(12)
                                                     font.weight: Font.DemiBold
                                                     wrapMode: Text.NoWrap
                                                     lineHeight: 1.15
@@ -382,10 +319,11 @@ Item {
 
                                                 Text {
                                                     Layout.fillWidth: true
-                                                    text: summary
+                                                    text: summary.replace(/\*\*/g, "")
+                                                textFormat: Text.PlainText
                                                     color: Theme.text
                                                     font.family: Theme.fontFamily
-                                                    font.pixelSize: Theme.px(10.8)
+                                                    font.pixelSize: Theme.px(12.5)
                                                     font.weight: Font.DemiBold
                                                     wrapMode: Text.WordWrap
                                                     lineHeight: 1.15
@@ -395,10 +333,11 @@ Item {
                                             Text {
                                                 Layout.fillWidth: true
                                                 visible: details.length > 0
-                                                text: details
+                                                text: details.replace(/\*\*/g, "")
+                                            textFormat: Text.PlainText
                                                 color: Theme.muted
                                                 font.family: Theme.fontFamily
-                                                font.pixelSize: Theme.px(9.8)
+                                                font.pixelSize: Theme.px(12)
                                                 wrapMode: Text.WordWrap
                                                 lineHeight: 1.15
                                             }
@@ -455,7 +394,7 @@ Item {
         }
         contentItem: Label {
             objectName: "UpdateConfirmationText"
-            text: "KFPS will close, run the verified updater, and reopen automatically after a successful update."
+            text: "Save your work first. KFPS will close and the updater will show download and installation progress. KFPS reopens after a successful update."
             color: Theme.text
             font.family: Theme.fontFamily
             font.pixelSize: Theme.px(13)

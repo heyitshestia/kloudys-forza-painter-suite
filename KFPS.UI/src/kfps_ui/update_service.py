@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from PySide6.QtCore import QCoreApplication, QObject, Slot
+from PySide6.QtCore import QCoreApplication, QObject, Property, Signal, Slot
 
 from .app_paths import AppPaths
 from .log_service import LogService
@@ -12,15 +12,28 @@ from .editor_launch import editor_is_open
 
 
 class UpdateService(QObject):
+    launchErrorChanged = Signal()
+
     def __init__(self, paths: AppPaths, log: LogService, parent=None):
         super().__init__(parent)
         self.paths = paths
         self.log = log
+        self._launch_error = ""
+
+    @Property(str, notify=launchErrorChanged)
+    def launchError(self):
+        return self._launch_error
+
+    def _set_error(self, message):
+        self._launch_error = message
+        self.launchErrorChanged.emit()
 
     @Slot()
     def startUpdate(self):
+        self._set_error("")
         if editor_is_open(self.paths):
-            self.log.append("Close the KFPS Editor window before updating. Save your work there first; KFPS will stay open.", "warning")
+            self._set_error("Close the KFPS Editor after saving your work, then try the update again.")
+            self.log.append(self._launch_error, "warning")
             return
         packaged = self.paths.app_root.name.lower() == "kloudysfh6painter"
         native_updaters = (
@@ -28,6 +41,7 @@ class UpdateService(QObject):
             self.paths.app_root / "KFPS-Updater.exe",
         ) if packaged else ()
         update_root = self.paths.app_root.parent
+        native_failed = False
         for native_updater in (path for path in native_updaters if path.is_file()):
             try:
                 flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | getattr(
@@ -50,10 +64,13 @@ class UpdateService(QObject):
                 QCoreApplication.quit()
                 return
             except Exception as exc:
+                native_failed = True
                 self.log.append(f"Could not start {native_updater.name}: {exc}", "warning")
 
         batch = self.paths.app_root / "03_update_from_github.bat"
         if not batch.is_file():
+            self._set_error("The updater could not start. Check the log and retry." if native_failed else
+                            "Updater missing. Get KFPS-Updater.exe and put it next to KFPS.exe.")
             self.log.append(f"Updater is missing: {batch}", "error")
             return
         try:
@@ -78,4 +95,5 @@ class UpdateService(QObject):
             self.log.append("Updater started. Closing KFPS.")
             QCoreApplication.quit()
         except Exception as exc:
+            self._set_error("The updater could not start. Check the log and retry.")
             self.log.append(f"Could not start updater: {exc}", "error")

@@ -86,6 +86,21 @@ class UpdateStatusTests(unittest.TestCase):
         self.assertEqual(self.service.snapshot(), {"localVersion": "3.1.77", "latestVersion": "3.1.78",
                                                   "available": True, "checked": True, "checking": False})
 
+    def test_not_checked_failed_and_retried_are_distinct(self):
+        self.assertEqual(self.service.latestVersion, "")
+        self.assertFalse(self.service.checkFailed)
+        self.server.status = 503
+        self.refresh()
+        self.assertTrue(self.service.checkFailed)
+        self.assertEqual(self.service.latestVersion, "")
+        self.server.status = 200
+        self.service.checkNow()
+        self.assertTrue(self.service.checking)
+        self.assertFalse(self.service.checkFailed)
+        self.finish()
+        self.assertTrue(self.service.checkSucceeded)
+        self.assertTrue(self.service.updateAvailable)
+
     def test_equal_older_and_newer_versions(self):
         for version, available in (("3.1.77", False), ("3.1.76", False), ("3.1.100", True), ("3.1.77.1", True)):
             with self.subTest(version=version):
@@ -103,6 +118,7 @@ class UpdateStatusTests(unittest.TestCase):
                 self.server.body, self.server.status = body, status
                 self.refresh()
                 self.assertFalse(self.service.checkSucceeded)
+                self.assertTrue(self.service.checkFailed)
                 self.assertTrue(self.service.updateAvailable)
                 self.assertEqual(self.service.latestVersion, "3.1.78")
 

@@ -32,7 +32,7 @@ class AppController(QObject):
 
     SUBTITLES = {
         "create": "Source, generation, preview, and next step without page scrolling.",
-        "outputs": "Select one JSON, inspect it, then import or export.",
+        "outputs": "Pick a vinyl to edit, place on a car or send to a game.",
         "liveries": "Owned cars, saved liveries and packages.",
         "community": "Browse, share, and download community-made vinyl artwork.",
         "editor": "Open the local vinyl editor and manage saved projects.",
@@ -46,7 +46,7 @@ class AppController(QObject):
         "background-remover": "Local image preparation.",
         "reports": "Create a local diagnostic report for support.",
         "update": "Check and apply app updates.",
-        "credits": "Project lineage, community thanks, upstream research, and license notices.",
+        "credits": "Project history, credits and licenses.",
     }
 
     # Keep the primary workflow free from the bottom log panel so all visible

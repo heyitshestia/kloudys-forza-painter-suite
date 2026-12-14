@@ -50,7 +50,7 @@ GlassPanel {
                 radius: Theme.corner(height / 2)
                 color: versionService.updateAvailable
                        ? (root.updateAlertPhase ? Theme.updateAlertText : Theme.updateAlertSurface)
-                       : (index === 3 ? Theme.signalSuccess : Theme.signalPrimary)
+                       : (index === 3 && versionService.checkSucceeded && !versionService.checking ? Theme.signalSuccess : Theme.signalPrimary)
                 opacity: 0.68
             }
         }
@@ -69,7 +69,7 @@ GlassPanel {
             radius: Theme.corner(width / 2)
             color: versionService.updateAvailable
                    ? (root.updateAlertPhase ? Theme.updateAlertText : Theme.updateAlertSurface)
-                   : Theme.success
+                   : (versionService.checkSucceeded && !versionService.checking ? Theme.success : Theme.muted)
             layer.enabled: !Theme.terminalMode && Theme.glassEffects && !screenshotMode
             layer.effect: MultiEffect {
                 shadowEnabled: true
