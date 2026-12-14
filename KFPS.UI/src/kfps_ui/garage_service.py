@@ -189,6 +189,14 @@ class GarageService(QObject):
     @Property(str, notify=changed)
     def selectedId(self): return self._selected
 
+    @Slot(result=int)
+    def selectedVisibleIndex(self):
+        # Avoid transferring every preceding car through the QML bridge on return.
+        try:
+            return self._visible_ids.index(self._selected)
+        except ValueError:
+            return -1
+
     @Property("QVariantList", notify=changed)
     def artworkOptions(self):
         row = self._row()
@@ -815,7 +823,7 @@ class GarageService(QObject):
         self._view_filter = view_filter
         if view_changed or visible_ids != self._visible_ids:
             self._visible_ids = visible_ids
-            self._model.replace(selected)
+            self._model.replace_if_changed(selected)
         if self._selected and not self._row() and not any(r["instanceId"] == self._selected for r in self._ordered_rows):
             self._selected = ""
         self.changed.emit()

@@ -135,6 +135,8 @@ def run(app, engine, shutdown):
                 if garage.busy: return
                 assert page.property("libraryTab") == 2
                 assert not garage.selectedAccountId and not garage.hasSource
+                assert window.findChild(QObject, "garageModelSourcePicker") is None
+                assert window.findChild(QObject, "garageLinkProject") is None
                 assert garage.accountsDiscovered and "could not be checked" in garage.accountStatus
                 assert js(find("garageAccountPicker"), "currentIndex") == 0
                 assert js(find("garageAccountPicker"), "displayText") == "Choose an account"
@@ -247,9 +249,11 @@ def run(app, engine, shutdown):
                 assert garage.total == 80, garage.status
                 assert find("garageCars").property("visible")
                 garage.select("1")
+                assert find("garageModelSourcePicker") is not None
                 js(find("garageSaveComparison"), "clicked()")
                 js(find("garageComparisonName"), "text = 'Before wing change'; comparisonName.accept()")
                 assert garage.savedComparisonId
+                assert find("garageLinkProject") is not None
                 assert len(garage.savedComparisons) == 1
                 garage.saveComparison('<img src="https://garage-test.invalid/pixel.png">')
                 js(find('garageSavedComparisons'), 'popup.open()')

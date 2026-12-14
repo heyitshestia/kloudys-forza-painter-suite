@@ -576,7 +576,7 @@ class FullLiveryService(QObject):
             {"label": f"{cars[car_id]} (ID {car_id})", "value": car_id}
             for car_id in sorted(cars)
         ]
-        self._sources.replace(grid_rows)
+        self._sources.replace_if_changed(grid_rows)
 
     def _replace_package_rows(self, rows) -> None:
         # Catalog metadata is display-only. Never parse packages to fill a row.
@@ -617,7 +617,7 @@ class FullLiveryService(QObject):
             self._browsed_package = ""
             if self._selected_package == removed:
                 self.showSourceGrid()
-        self._packages.replace(grid_rows)
+        self._packages.replace_if_changed(grid_rows)
 
     def _available_package(self, path: Any) -> bool:
         if not isinstance(path, str) or path not in self._package_details:

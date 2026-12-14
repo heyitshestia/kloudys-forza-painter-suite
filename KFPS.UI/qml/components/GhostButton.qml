@@ -87,6 +87,7 @@ Button {
 
         AngularControlFrame {
             anchors.fill: parent
+            active: true // This button also uses the frame under its normal surface.
             visible: !(Theme.floatingPanelsEnabled && root.floatingOption && !root.checkedState)
             fillColor: root.down
                        ? Theme.ghostPressedSurface

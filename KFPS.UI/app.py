@@ -49,7 +49,7 @@ from kfps_ui.help_service import HelpService
 from kfps_ui.json_service import JsonService
 from kfps_ui.log_service import LogService
 from kfps_ui.preview_service import PreviewService
-from kfps_ui.qml_lifecycle import dispose_qml_application, exec_qml_application
+from kfps_ui.qml_lifecycle import PageLoadTimer, dispose_qml_application, exec_qml_application
 from kfps_ui.report_service import ReportService
 from kfps_ui.renderer_policy import apply_renderer_policy, select_renderer_policy
 from kfps_ui.runtime_service import RuntimeService
@@ -507,6 +507,7 @@ def main(*, workspace_runtime=None):
         dispose_qml_application(engine, shutdown_services)
         return 2
     window = engine.rootObjects()[0]
+    PageLoadTimer(window, engine)
     if not app_icon.isNull() and hasattr(window, "setIcon"):
         window.setIcon(app_icon)
     try:

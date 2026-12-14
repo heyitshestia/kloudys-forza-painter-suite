@@ -73,6 +73,7 @@
     let disposed = false;
     let generation = 0;
     let pageVisible = true, inactiveTimer = null, inactiveCacheReleased = false;
+    let retainedFrame = null;
     let lastVisibleAt = -Infinity, inactiveRetainedBytes = 0;
     const deviceMemory = Number(globalThis.navigator?.deviceMemory);
     const inactiveBudget = (deviceMemory > 0 && deviceMemory <= 4 ? 32 : 96) * 1024 * 1024;
@@ -113,16 +114,31 @@
       if (disposed || pageVisible === Boolean(visible)) return;
       pageVisible = Boolean(visible);
       clearTimeout(inactiveTimer); inactiveTimer = null;
+      const canvas = scene.canvas();
       if (pageVisible) {
+        const frame = retainedFrame;
+        retainedFrame = null;
         lastVisibleAt = Date.now(); inactiveRetainedBytes = 0;
         if (inactiveCacheReleased) {
           inactiveCacheReleased = false;
           warmDocumentCaches({ deferFabric: true });
-        } else scene.canvas()?.requestRenderAll?.();
+        } else if (!frame || canvas !== frame.canvas || frame.epoch !== scene.generation()
+                   || frame.width !== canvas.width || frame.height !== canvas.height
+                   || frame.dpr !== globalThis.devicePixelRatio || canvas.contextContainer?.isContextLost?.()
+                   || frame.viewport.some((value, i) => value !== canvas.viewportTransform?.[i])) {
+          canvas?.requestRenderAll?.();
+        }
         return;
       }
+      // Fabric sets isRendering to zero on completion AND on cancellation.
+      // Check before cancelling; an interrupted frame needs a real repaint.
+      retainedFrame = canvas?.isRendering === 0 && canvas.viewportTransform?.length === 6
+        && !hybridRenderActive && !hybridRenderFrame && !documentWarmup
+        ? { canvas, epoch: scene.generation(), width: canvas.width, height: canvas.height,
+            dpr: globalThis.devicePixelRatio, viewport: [...canvas.viewportTransform] }
+        : null;
       endHybridRenderNow();
-      scene.canvas()?.cancelRequestedRender?.();
+      canvas?.cancelRequestedRender?.();
       // A recently revisited document stays warm longer, within the same cap.
       // Neither phase owns source bitmaps, document objects or recovery data.
       const retentionMs = Date.now() - lastVisibleAt < 15000 ? 60000 : 30000;
@@ -160,6 +176,7 @@
       }
     }
     function reset(reason = "") {
+      retainedFrame = null;
       generation++;
       hybridDisabledReason = reason;
       endHybridRenderNow();

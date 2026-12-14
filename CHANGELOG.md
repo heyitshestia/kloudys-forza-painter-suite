@@ -1,5 +1,11 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.10
+
+- Switching back and forth between KFPS, the Editor and Livery Studio should feel a lot smoother now.
+- Some tabs took a hot minute to open the first time. Outputs, Garage and Community should pop up quicker now.
+- Fixed that annoying hitch when going back to My Cars. It'll also take you back to the car you had selected.
+
 ## 3.2.9
 
 - Garage distinguishes a saved preview, an editable project and a verified installable package. Use **Export Selected** for a saved livery or **Choose package** when Studio needs an eligible same-car template. Installing creates a new design rather than replacing an existing one.

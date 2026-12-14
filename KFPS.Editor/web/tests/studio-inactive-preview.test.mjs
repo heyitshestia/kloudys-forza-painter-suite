@@ -13,7 +13,7 @@ function between(text,start,end) {
 function harness(extra={}) {
   const timers=new Map();let serial=0,now=100000;
   const c=vm.createContext({document:{hidden:true},disposed:false,busy:false,config:{},
-    inactivePreviewTimer:null,previewCachesReleased:false,queued:7,previewExpiresAt:0,lastPreviewVisibleAt:-Infinity,
+    inactivePreviewTimer:null,previewCachesReleased:false,previewFramePending:false,queued:7,previewExpiresAt:0,lastPreviewVisibleAt:-Infinity,
     inactivePreviewBudget:96*1024*1024,Date:{now:()=>now},dirtySections:new Set(),
     sectionCanvases:new Map([['Left',{width:2048,height:1024}]]),sectionCanvas:{width:2048,height:1024},
     atlas:{width:2048,height:892},images:new Map([['source',{}]]),activeQuality:'balanced',
@@ -42,6 +42,17 @@ test('Studio trims largest sections to its budget and only marks retired section
   assert.deepEqual([...c.dirtySections],['Large']);
   assert.equal(c.sectionCanvas.width,2048);
   c.document.hidden=false;c.handlePreviewVisibility();assert.equal(c.marks,0);assert.equal(c.schedules,1);
+});
+
+test('a brief switch reuses the finished preview but resumes a cancelled frame',()=>{
+  const {c}=harness({queued:0});
+  c.handlePreviewVisibility();
+  c.document.hidden=false;c.handlePreviewVisibility();
+  assert.equal(c.schedules,0);
+  c.queued=42;c.document.hidden=true;c.handlePreviewVisibility();
+  assert.equal(c.queued,0);
+  c.document.hidden=false;c.handlePreviewVisibility();
+  assert.equal(c.schedules,1);
 });
 
 test('recently revisited Studio retains its bounded caches for sixty seconds',()=>{

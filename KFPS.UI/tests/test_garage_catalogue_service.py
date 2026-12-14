@@ -4,12 +4,12 @@ import json
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import test_garage_service as fixtures
-from kfps_ui.garage_service import GarageService
 from kfps_ui.garage_index import GarageModelMissing
+from kfps_ui.garage_service import GarageService
 
 
 CATALOGUE = [
@@ -33,6 +33,25 @@ class GarageCatalogueServiceTests(unittest.TestCase):
             self.app.processEvents()
             time.sleep(.005)
         self.assertFalse(self.service.catalogueBusy)
+
+    def test_return_preserves_identical_tiles_but_refreshes_changed_rows_and_index(self):
+        s = self.service
+        s.activate()
+        self.catalogue()
+        s.select("catalogue:123")
+        self.assertEqual(s.selectedVisibleIndex(), 2)
+        resets = Mock()
+        s.cars.modelReset.connect(resets)
+        self.catalogue()
+        resets.assert_not_called()
+        s._apply_catalogue({"game": "", "cars": [{**CATALOGUE[0], "title": "Zeta Coupe II"},
+                                               *CATALOGUE[1:]], "status": "ready"})
+        resets.assert_called_once()
+        self.assertEqual(s.cars.rows[s.selectedVisibleIndex()]["title"], "Zeta Coupe II")
+        s.setSearch("Beta")
+        self.assertEqual(s.selectedVisibleIndex(), -1)
+        s.setSearch("")
+        self.assertEqual(s.selectedVisibleIndex(), 2)
 
     def test_manufacturer_order_ignores_year_prefix_and_keeps_priority_sorts(self):
         s = self.service
@@ -108,26 +127,38 @@ class GarageCatalogueServiceTests(unittest.TestCase):
         self.assertEqual(4, s.browseTotal)
         self.assertEqual({"1", "2", "3", "catalogue:789"}, {r["instanceId"] for r in s.cars.rows})
         s.select("catalogue:789")
-        stock, fitted = [], []
-        s.stockPreviewRequested.connect(lambda car: stock.append(("preview", car)))
-        s.stockStudioRequested.connect(lambda car: stock.append(("studio", car)))
-        s.previewRequested.connect(lambda *args: fitted.append(args))
-        s.studioRequested.connect(lambda *args: fitted.append(args))
-        asset = SimpleNamespace(car_id=789, model_code="ALP_Roadster")
-        with patch.object(s, "_start_worker", side_effect=lambda work, kind: work()), \
-                patch("kfps_ui.garage_service.resolve_body_vehicle",
-                      side_effect=[GarageModelMissing("No exact model"), asset, asset]) as resolve:
+        identity = {"car_id": 789, "model_code": "ALP_Roadster"}
+        previews, studios, builds = [], [], []
+        s.stockPreviewRequested.connect(previews.append)
+        s.stockStudioRequested.connect(studios.append)
+        s.previewRequested.connect(lambda *args: builds.append(args))
+        s.studioRequested.connect(lambda *args: builds.append(args))
+        # A stock car can use automatic model discovery without a linked game
+        # folder, but must never acquire an owned build or comparison.
+        asset = SimpleNamespace(**identity)
+        with patch("kfps_ui.garage_service.resolve_body_vehicle",
+                   side_effect=[GarageModelMissing("No exact model"), asset, asset]) as resolve, \
+                patch("kfps_ui.garage_service.body_snapshot") as snapshot:
             s.openPreview()
+            self.wait_scan()
             self.assertTrue(s.modelMissing)
-            self.assertEqual([], stock)
+            self.assertFalse(previews or studios or builds)
             s.openPreview()
+            self.wait_scan()
+            self.assertEqual([identity], previews)
+            self.assertEqual([], studios)
             s.openStudio()
+            self.wait_scan()
+            self.assertEqual([identity], studios)
+            self.assertEqual(3, resolve.call_count)
+            for call in resolve.call_args_list:
+                self.assertEqual(("", 789), (call.args[0], call.args[2]))
+                self.assertEqual("ALP_Roadster", call.kwargs["model_code"])
             s.pinComparison()
             self.assertIsNone(s._compare)
-            self.assertEqual(3, resolve.call_count)
-            self.assertEqual([("preview", {"car_id": 789, "model_code": "ALP_Roadster"}),
-                              ("studio", {"car_id": 789, "model_code": "ALP_Roadster"})], stock)
-            self.assertEqual([], fitted)
+            snapshot.assert_not_called()
+        self.assertFalse(builds)
+        self.assertIsNone(s._row())
         self.assertEqual("Not owned", s.details["ownership"])
         s.select("2")
         self.assertTrue(s.details["owned"])

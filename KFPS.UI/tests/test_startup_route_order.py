@@ -127,6 +127,8 @@ class StartupRouteOrderTests(unittest.TestCase):
                 window = engine.rootObjects()[0]
                 context = engine.rootContext()
                 controller = context.contextProperty("appController")
+                page_timer = window.findChild(module.PageLoadTimer)
+                assert page_timer is not None
                 assert controller.currentPage == "editor"
                 assert not any(item.metaObject().className().startswith("CreatePage_")
                                for item in window.findChildren(QQuickItem))
@@ -138,12 +140,16 @@ class StartupRouteOrderTests(unittest.TestCase):
                         ready = QQmlExpression(context, host, "item !== null && item.visible")
                         if not ready.evaluate()[0]:
                             return
+                        assert not page_timer.isActive(), "Page timer left running after load"
                         checked.append(controller.currentPage)
                         if state[0] == "editor":
                             assert not any(item.metaObject().className().startswith("CreatePage_")
                                            for item in window.findChildren(QQuickItem))
+                            controller.navigate("help")
+                            assert page_timer.isActive() and window.property("pageLoading")
                             state[0] = "create"
                             controller.navigate("create")
+                            assert not page_timer.isActive(), "Abandoned page kept the timer alive"
                         elif state[0] == "create":
                             assert any(item.metaObject().className().startswith("CreatePage_")
                                        for item in window.findChildren(QQuickItem))
@@ -151,6 +157,7 @@ class StartupRouteOrderTests(unittest.TestCase):
                             version._available = True
                             version.changed.emit()
                             assert controller.currentPage == "update"
+                            assert page_timer.isActive() and window.property("pageLoading")
                             state[0] = "update"
                         else:
                             timer.stop()

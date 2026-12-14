@@ -42,7 +42,7 @@ elif fixture_policy == 'coalescing-only':
 else:
     assert fixture_policy == 'no-release'
     start = page_source.index('function releaseIfHidden()')
-    end = page_source.index('onRequestedChanged:', start)
+    end = page_source.index('Timer {', start)
     page_source = page_source[:start] + 'function releaseIfHidden() {}\n                        ' + page_source[end:]
 components_url = QUrl.fromLocalFile(str(page_path.parent.parent / 'components')).toString()
 page_source = page_source.replace('import "../components"', 'import "' + components_url + '"')
@@ -286,15 +286,40 @@ def run(app, engine, shutdown):
                 return
             elif stage[0] == 3:
                 loader = find('GarageBrowserLoader')
+                if fixture_policy == 'current' and not held.get('short_return'):
+                    # This tick spans the search debounce but not the grid retention timer.
+                    assert not garage.searchText and not held['search_timer'].property('running')
+                    assert held['search'].property('text') == garage.searchText
+                    tabs = find('liveryLibraryTabs')
+                    js(tabs, 'setCurrentIndex(2)')
+                    assert loader.property('item') is held['panel'] and loader.property('visible')
+                    assert garage.selectedId == '1'
+                    js(tabs, 'setCurrentIndex(0)')
+                    held['short_return'] = True
+                    return
                 if not release_ready(loader):
                     return
                 assert_released(loader)
                 checked.append('settled-tab-releases-context-and-search-work')
                 garage.select('2')
-                js(find('liveryLibraryTabs'), 'setCurrentIndex(2)')
+                tabs = find('liveryLibraryTabs')
+                incubation_timer.stop()
+                js(tabs, 'setCurrentIndex(2)')
                 assert loader.property('active')
+                if fixture_policy == 'current':
+                    assert js(loader, 'asynchronous && status === Loader.Loading && !visible')
+                    assert window.property('pageLoading')
+                    js(tabs, 'setCurrentIndex(0)')
+                    assert not window.property('pageLoading')
+                    assert loader.property('active'), 'A short detour cancelled the rebuild'
+                    js(tabs, 'setCurrentIndex(2)')
+                    assert window.property('pageLoading')
+                incubation_timer.start(5)
             elif stage[0] == 4:
                 loader = find('GarageBrowserLoader')
+                if js(loader, 'status === Loader.Loading'):
+                    return
+                assert loader.property('visible') and not window.property('pageLoading')
                 assert loader.property('item') is not held['panel']
                 assert garage.selectedId == '2'
                 assert js(find('garageCars'), 'currentItem.instanceId') == '2'
@@ -318,6 +343,9 @@ def run(app, engine, shutdown):
                 controller.navigate('liveries')
             elif stage[0] == 6:
                 loader = find('GarageBrowserLoader')
+                if js(loader, 'status === Loader.Loading'):
+                    return
+                assert loader.property('visible') and not window.property('pageLoading')
                 assert js(find('garageCars'), 'currentItem.instanceId') == '2'
                 checked.append('navigation-return-current-selection')
                 remember_panel(loader)
@@ -411,8 +439,8 @@ assert not resource_requests, resource_requests
 assert len(checked) == {'pending': 4, 'cancel': 8, 'lifetime': 7}[scenario], checked
 (profile / 'result.json').write_text(json.dumps({'scenario': scenario, 'checked': checked}))
 '''
-    return (prelude + (f'\nfixture_policy = {fixture_policy!r}\n' + LOADER_POLICY_FIXTURE
-                      if fixture_policy != 'current' else '')
+    return (prelude + f'\nfixture_policy = {fixture_policy!r}\n'
+            + (LOADER_POLICY_FIXTURE if fixture_policy != 'current' else '')
             + f'\nscenario = {scenario!r}\nrelease_control = {release_control!r}\n' + LIFETIME_RUN + launch + ending)
 
 

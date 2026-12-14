@@ -308,8 +308,8 @@ class QmlRefinementTests(unittest.TestCase):
             r"RecentJsonRow|KfpsLinkText|WorkflowCard)\s*\{"
         )
         missing: list[str] = []
-        for folder_name in ("pages", "shell"):
-            for path in sorted((QML / folder_name).glob("*.qml")):
+        for pattern in ("pages/*.qml", "shell/*.qml", "components/*ModelSource.qml"):
+            for path in sorted(QML.glob(pattern)):
                 lines = path.read_text(encoding="utf-8").splitlines()
                 for index, first_line in enumerate(lines):
                     match = control_pattern.match(first_line)

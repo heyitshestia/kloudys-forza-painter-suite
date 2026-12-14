@@ -27,20 +27,30 @@ Item {
         return "Snapshot: " + (isNaN(date.getTime()) ? scanned : date.toISOString().slice(0, 16).replace("T", " ") + " UTC")
     }
     function fieldLabel(name) { return name.replace(/([a-z])([A-Z])/g, "$1 $2") }
+    function pauseBrowsing() {
+        if (searchDelay.running) {
+            searchDelay.stop()
+            searchField.text = Qt.binding(function() { return root.service.searchText })
+        }
+        comparisonName.close()
+        removeComparison.close()
+    }
     function prepareForUnload() {
         // Cancel buffered tile creation before the Loader invalidates our context.
         cars.model = null
     }
     function positionSelection() {
-        for (let i = 0; i < root.service.visibleCount; ++i) {
-            if (root.service.cars.get(i).instanceId === root.service.selectedId) {
-                cars.currentIndex = i
-                cars.positionViewAtIndex(i, GridView.Contain)
-                return
-            }
+        if (!visible || !root.service.selectedId) return
+        const index = root.service.selectedVisibleIndex()
+        if (index >= 0) {
+            cars.currentIndex = index
+            cars.positionViewAtIndex(index, GridView.Contain)
         }
     }
     Component.onCompleted: Qt.callLater(positionSelection)
+    // An asynchronously incubated panel can finish construction while
+    // its Loader is still hidden. Restore the current car once shown.
+    onVisibleChanged: if (visible) Qt.callLater(positionSelection)
     Connections {
         target: root.service.cars
         function onModelReset() { Qt.callLater(root.positionSelection) }
@@ -208,6 +218,7 @@ Item {
             columns: root.narrow ? 2 : 3
             visible: root.service.browseTotal > 0
             KfpsTextField {
+                id: searchField
                 objectName: "garageSearch"
                 Layout.fillWidth: true
                 Layout.columnSpan: root.narrow ? 2 : 1
@@ -425,11 +436,14 @@ Item {
                         onClicked: { root.buildRequested(); root.service.openStudio() }
                     }
                     CopyText { text: root.details.owned ? "Current body build / No artwork" : "Stock body / No artwork"; color: Theme.muted }
-                    GarageModelSource {
+                    Loader {
                         Layout.fillWidth: true
-                        visible: root.service.selectedId.length > 0
-                        service: root.service
-                        launchBusy: root.launchBusy
+                        active: root.service.selectedId.length > 0
+                        visible: active
+                        sourceComponent: GarageModelSource {
+                            service: root.service
+                            launchBusy: root.launchBusy
+                        }
                     }
                     GhostButton {
                         Layout.fillWidth: true
@@ -562,47 +576,50 @@ Item {
                             onClicked: removeComparison.open()
                         }
                     }
-                    ColumnLayout {
+                    Loader {
                         Layout.fillWidth: true
-                        visible: root.service.savedComparisonId.length > 0
-                        GhostButton {
-                            objectName: "garageLinkProject"
-                            text: root.service.projectLinked ? "Relink Studio Project" : "Link Studio Project"
-                            iconName: "folder"
-                            Layout.fillWidth: true
-                            enabled: !root.service.busy
-                            onClicked: root.service.chooseProject()
-                        }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            visible: root.service.projectLinked
+                        active: root.service.savedComparisonId.length > 0
+                        visible: active
+                        sourceComponent: ColumnLayout {
                             GhostButton {
-                                objectName: "garageCheckProject"
-                                text: "Check Project"
-                                iconName: "refresh"
-                                dense: true
-                                enabled: !root.service.busy
-                                onClicked: root.service.checkProject()
-                            }
-                            GhostButton {
-                                objectName: "garageShowProject"
-                                text: "Show Folder"
+                                objectName: "garageLinkProject"
+                                text: root.service.projectLinked ? "Relink Studio Project" : "Link Studio Project"
                                 iconName: "folder"
-                                dense: true
+                                Layout.fillWidth: true
                                 enabled: !root.service.busy
-                                onClicked: root.service.revealProject()
+                                onClicked: root.service.chooseProject()
                             }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                visible: root.service.projectLinked
+                                GhostButton {
+                                    objectName: "garageCheckProject"
+                                    text: "Check Project"
+                                    iconName: "refresh"
+                                    dense: true
+                                    enabled: !root.service.busy
+                                    onClicked: root.service.checkProject()
+                                }
+                                GhostButton {
+                                    objectName: "garageShowProject"
+                                    text: "Show Folder"
+                                    iconName: "folder"
+                                    dense: true
+                                    enabled: !root.service.busy
+                                    onClicked: root.service.revealProject()
+                                }
+                            }
+                            GhostButton {
+                                objectName: "garageOpenProject"
+                                text: "Open Linked Project"
+                                iconName: "editor"
+                                Layout.fillWidth: true
+                                visible: root.service.projectLinked
+                                enabled: !root.service.busy && !root.launchBusy
+                                onClicked: { root.buildRequested(); root.service.openProject() }
+                            }
+                            CopyText { text: root.service.projectStatus; color: Theme.muted }
                         }
-                        GhostButton {
-                            objectName: "garageOpenProject"
-                            text: "Open Linked Project"
-                            iconName: "editor"
-                            Layout.fillWidth: true
-                            visible: root.service.projectLinked
-                            enabled: !root.service.busy && !root.launchBusy
-                            onClicked: { root.buildRequested(); root.service.openProject() }
-                        }
-                        CopyText { text: root.service.projectStatus; color: Theme.muted }
                     }
                     Rectangle { Layout.fillWidth: true; height: 1; color: Theme.divider }
                     KfpsCheckBox {

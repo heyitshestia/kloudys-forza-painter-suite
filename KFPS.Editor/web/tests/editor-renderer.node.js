@@ -135,11 +135,36 @@ test('inactive cache resume shows GPU preview before rebuilding Fabric in bounde
   assert.equal(painted.length,300);assert.equal(requests,1);
 });
 
+test('only an unchanged, finished Fabric frame survives a quick tab switch',t=>{
+  const f=fixture(t);
+  let paints=0;
+  f.canvas.requestRenderAll=()=>paints++;
+  f.canvas.cancelRequestedRender=()=>{f.canvas.isRendering=0;};
+  f.canvas.isRendering=0;
+  function roundTrip(change=()=>{}){
+    f.owner.setPageVisible(false);
+    change();
+    f.owner.setPageVisible(true);
+  }
+  for(let i=0;i<20;i++)roundTrip();
+  assert.equal(paints,0);
+  f.canvas.isRendering=42;
+  roundTrip();
+  assert.equal(paints,1);
+  roundTrip(f.replaceIdentity);
+  roundTrip(()=>f.canvas.width++);
+  roundTrip(()=>f.canvas.viewportTransform[4]++);
+  roundTrip(()=>f.owner.reset());
+  assert.equal(paints,5);
+});
+
 test('quick return requeues interrupted paint and hidden late work cannot grow GPU caches',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const f=fixture(t);let paints=0;
   f.canvas.requestRenderAll=()=>paints++;
+  assert.ok(f.owner.beginHybridRender());
   assert.ok(f.owner.hybridRenderNow());
+  f.canvas.isRendering=0;
   f.owner.setPageVisible(false);paints=0;
   f.owner.setPageVisible(true);assert.equal(paints,1);
   f.owner.setPageVisible(false);t.mock.timers.tick(5000);

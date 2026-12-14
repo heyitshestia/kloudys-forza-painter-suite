@@ -88,6 +88,7 @@ Button {
 
         AngularControlFrame {
             anchors.fill: parent
+            active: true // Navigation uses this frame even with non-angular controls.
             visible: !Theme.floatingPanelsEnabled || root.active
             fillColor: root.active
                        ? Theme.navActiveMiddle

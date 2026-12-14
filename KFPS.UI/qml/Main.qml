@@ -13,6 +13,10 @@ ApplicationWindow {
     minimumWidth: Metrics.minWidth
     minimumHeight: Metrics.minHeight
     visible: false
+    readonly property bool pageLoading: visible && visibility !== Window.Minimized && pageLoader.visible
+                                        && (pageLoader.currentLoader.status === Loader.Loading
+                                            || (pageLoader.currentPage === "liveries" && !!pageLoader.item
+                                                && pageLoader.item.garageLoading))
     color: Theme.backgroundA
     readonly property bool instrumentInterface: Theme.chromeMetric("instrumentInterface", 0) > 0
     readonly property Item supportReportTarget: instrumentConsole.item ? instrumentConsole.item.reportTarget : sidebar.reportTarget
@@ -386,7 +390,6 @@ ApplicationWindow {
                         Layout.minimumHeight: Theme.px(100)
                         clip: true
                         currentPage: appController.currentPage
-                        opacity: 1
                         transform: Translate {
                             x: pageTransition.contentOffsetX
                             y: pageTransition.contentOffsetY
@@ -394,29 +397,24 @@ ApplicationWindow {
 
                         onPageLoaded: function(page, item) {
                             Qt.callLater(window.focusPendingSetting)
-                            if (page === currentPage && pageTransition.replayOnContentReady)
+                            if (page === currentPage && pageTransition.replayOnContentReady && !pageTransition.suppressed)
                                 pageTransition.play()
                         }
 
                         onCurrentPageChanged: {
-                            if (!Theme.reducedMotion) {
-                                opacity = 0
-                                pageFade.restart()
+                            // Never obscure a ready page. A rapid sequence gets one
+                            // themed transition, not a new animation for every click.
+                            if (Theme.reducedMotion || !Theme.pageTransitionComponentFile)
+                                return
+                            pageTransition.suppressed = navigationQuiet.running
+                            navigationQuiet.restart()
+                            if (!pageTransition.suppressed)
                                 pageTransition.play()
-                            } else {
-                                pageFade.stop()
-                                opacity = 1
-                            }
                         }
 
-                        NumberAnimation {
-                            id: pageFade
-                            target: pageLoader
-                            property: "opacity"
-                            from: 0
-                            to: 1
-                            duration: Theme.reducedMotion ? 110 : Math.min(280, Theme.pageTransitionDuration)
-                            easing.type: Easing.OutCubic
+                        Timer {
+                            id: navigationQuiet
+                            interval: 300
                         }
                     }
 

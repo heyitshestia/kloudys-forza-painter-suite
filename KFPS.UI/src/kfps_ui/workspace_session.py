@@ -188,6 +188,12 @@ class WorkspaceSession(QObject):
         self.timer = QTimer(self)
         self.timer.setInterval(30000)
         self.timer.timeout.connect(self.capture)
+        self._sampled = set()
+        self._pending_selection = set()
+        self._selection_timer = QTimer(self)
+        self._selection_timer.setSingleShot(True)
+        self._selection_timer.setInterval(250)
+        self._selection_timer.timeout.connect(self._capture_selection)
         self.shell.surfaceInstalled.connect(self.attach)
         self.shell.surfaceRetired.connect(self.retired)
         self.shell.sessionClosePreparing.connect(self.capture_close)
@@ -254,6 +260,8 @@ class WorkspaceSession(QObject):
 
     def explicit_open(self, name):
         self._finish_restore(name, "cancelled")
+        self._sampled.discard(name)
+        self._pending_selection.discard(name)
         self.staged.pop(name, None)
         self.loading.pop(name, None)
         nonce = self.nonces.pop(name, None)
@@ -317,6 +325,8 @@ class WorkspaceSession(QObject):
                 or not callable(getattr(getattr(owner, "page", None), "runJavaScript", None))):
             return
         self._attached[name] = owner
+        self._sampled.discard(name)
+        self._pending_selection.discard(name)
         self.staged.pop(name, None)
         title_changed = getattr(owner.page, "titleChanged", None)
         if title_changed is not None:
@@ -333,6 +343,8 @@ class WorkspaceSession(QObject):
         if not isValid(self) or self.closed or self.shell.owners.get(name) is not owner:
             return
         self.inflight.pop(name, None)
+        self._sampled.discard(name)
+        self._pending_selection.discard(name)
         self.navigating.add(name)
         if name == "Studio" and name in self.dispatched:
             self.reloading.add(name)
@@ -381,9 +393,26 @@ class WorkspaceSession(QObject):
         self.schedule()
 
     def selection_changed(self, previous, selected):
-        self.capture(previous)
-        self.capture(selected)
+        if self.closed or self.shell._shutdown:
+            return
+        # Snapshotting Studio checks the entire layout. Coalesce only routine
+        # tab changes; initial references, restoration and close stay immediate.
+        for name in (previous, selected):
+            if name not in SURFACES or name not in self.shell.owners:
+                continue
+            if name not in self._sampled or name in self.loading:
+                self.capture(name)
+            else:
+                self._pending_selection.add(name)
+        if self._pending_selection:
+            self._selection_timer.start()
         self.schedule()
+
+    def _capture_selection(self):
+        pending, self._pending_selection = self._pending_selection, set()
+        for name in SURFACES:
+            if name in pending:
+                self.capture(name)
 
     def activity_changed(self):
         if self.shell.isVisible() and not self.shell.isMinimized() and not self.shell._closing:
@@ -392,6 +421,8 @@ class WorkspaceSession(QObject):
 
     def capture_close(self):
         self.timer.stop()
+        self._selection_timer.stop()
+        self._pending_selection.clear()
         for name in SURFACES:
             self.capture(name)
 
@@ -408,6 +439,8 @@ class WorkspaceSession(QObject):
 
     def retired(self, name, whole):
         self._finish_restore(name, "cancelled")
+        self._sampled.discard(name)
+        self._pending_selection.discard(name)
         self._attached.pop(name, None)
         self.inflight.pop(name, None)
         self.loading.pop(name, None)
@@ -438,6 +471,7 @@ class WorkspaceSession(QObject):
             return
         if name in self.inflight or name in self.navigating:
             return
+        self._pending_selection.discard(name)
         if name in self.loading and not self.shell._closing and self.shell._selected == name:
             self.attempts[name] += 1
             if self.attempts[name] > 30:
@@ -519,6 +553,7 @@ class WorkspaceSession(QObject):
                 if name == "Editor":
                     self._finish_restore(name, "completed")
                 self.current[name] = item
+                self._sampled.add(name)
                 self.loading.pop(name, None)
                 self.nonces.pop(name, None)
                 self.attempts.pop(name, None)
@@ -553,6 +588,8 @@ class WorkspaceSession(QObject):
             self._finish_restore(name, "cancelled")
         self.closed = True
         self.timer.stop()
+        self._selection_timer.stop()
+        self._pending_selection.clear()
         self.inflight.clear()
         self.loading.clear()
         self.nonces.clear()

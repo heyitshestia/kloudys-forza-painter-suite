@@ -15,12 +15,14 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: root.choices.length === 0
         text: "Review model source"
+        toolTipText: "Review which FH6 installation supplies the model for this car."
         iconName: "folder"
         onClicked: root.service.reviewModelSource()
     }
     KfpsComboBox {
         id: picker
         objectName: "garageModelSourcePicker"
+        toolTipText: "Choose an installation to see its model path before continuing."
         Layout.fillWidth: true
         visible: root.choices.length > 0
         model: ["Choose a model archive"].concat(root.choices.map(key => {
@@ -34,6 +36,7 @@ ColumnLayout {
         id: remember
         visible: picker.visible
         text: "Remember for this car"
+        toolTipText: "Reuse this source when the same model is available for this car."
         checked: true
     }
     Text {
@@ -51,6 +54,7 @@ ColumnLayout {
         visible: picker.visible
         enabled: picker.currentIndex > 0
         text: "Use selected source"
+        toolTipText: "Continue with this installation's car model."
         iconName: "source-check"
         onClicked: root.service.chooseModelSource(root.choices[picker.currentIndex - 1], remember.checked)
     }
@@ -59,6 +63,7 @@ ColumnLayout {
         visible: picker.visible
         text: "Cancel"
         iconName: "chevron-left"
+        toolTipText: "Keep the current model source and return to My Cars."
         onClicked: root.service.cancelModelChoice()
     }
 }

@@ -17,6 +17,7 @@ Item {
     property bool showGallery: true
     property int libraryTab: garage ? 2 : 0
     property bool pageReady: false
+    readonly property bool garageLoading: garageLoader.requested && garageLoader.status === Loader.Loading
     property string garageLaunchTarget: ""
     readonly property var garage: typeof garageService !== "undefined" ? garageService : null
     onLibraryTabChanged: {
@@ -757,16 +758,32 @@ Item {
                         anchors.fill: parent
                         readonly property bool requested: root.pageActive && root.showGallery && root.libraryTab === 2 && root.garage !== null
                         active: false
-                        visible: requested
+                        visible: requested && status === Loader.Ready
+                        // Initial construction is part of the outer page load. On
+                        // later visits don't rebuild the whole grid inside a click.
+                        asynchronous: false
                         function releaseIfHidden() {
                             if (requested) return
                             if (item) item.prepareForUnload()
                             active = false
+                            asynchronous = true
+                        }
+                        // Keep just the grid through a short detour. The viewer
+                        // and worker still shut down immediately on page exit.
+                        Timer {
+                            id: releaseGarage
+                            interval: 5000
+                            onTriggered: garageLoader.releaseIfHidden()
                         }
                         onRequestedChanged: {
-                            if (requested) active = true
-                            // Finish the current signal/creation stack before releasing its context.
-                            else Qt.callLater(releaseIfHidden)
+                            releaseGarage.stop()
+                            if (requested) {
+                                active = true
+                            } else if (active) {
+                                if (item) item.pauseBrowsing()
+                                // This also covers a brief preview or an in-flight rebuild.
+                                releaseGarage.start()
+                            }
                         }
                         Component.onCompleted: active = requested
                         sourceComponent: GarageBrowser {
@@ -774,6 +791,13 @@ Item {
                             launchBusy: fullLiveryService.running || editorService.studioLaunching
                             onBuildRequested: root.garageLaunchTarget = ""
                         }
+                    }
+
+                    Label {
+                        anchors.centerIn: parent
+                        visible: root.garageLoading
+                        text: "Loading cars..."
+                        color: Theme.text
                     }
 
                     LiveryThumbnailGrid {

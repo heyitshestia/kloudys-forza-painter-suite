@@ -6,9 +6,10 @@ Item {
     objectName: "ThemedPageTransition"
 
     enabled: false
-    visible: transitionLoader.active
-    readonly property real contentOffsetX: transitionLoader.item && typeof transitionLoader.item.contentOffsetX === "number" ? transitionLoader.item.contentOffsetX : 0
-    readonly property real contentOffsetY: transitionLoader.item && typeof transitionLoader.item.contentOffsetY === "number" ? transitionLoader.item.contentOffsetY : 0
+    property bool suppressed: false
+    visible: transitionLoader.active && !suppressed && !Theme.reducedMotion
+    readonly property real contentOffsetX: visible && transitionLoader.item && typeof transitionLoader.item.contentOffsetX === "number" ? transitionLoader.item.contentOffsetX : 0
+    readonly property real contentOffsetY: visible && transitionLoader.item && typeof transitionLoader.item.contentOffsetY === "number" ? transitionLoader.item.contentOffsetY : 0
     readonly property bool replayOnContentReady: transitionLoader.item && transitionLoader.item.replayOnContentReady === true
 
     function play() {

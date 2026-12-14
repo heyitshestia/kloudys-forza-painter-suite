@@ -42,6 +42,7 @@ Popup {
         }
         KfpsComboBox {
             id: source
+            toolTipText: "Choose an installation to see its model path before continuing."
             visible: popup.choosing
             Layout.fillWidth: true
             model: ["Choose an archive"].concat((popup.decision.choices || []).map(key => {
@@ -51,7 +52,13 @@ Popup {
             labelTextFormat: Text.PlainText
             onModelChanged: currentIndex = 0
         }
-        KfpsCheckBox { id: remember; visible: popup.choosing; text: "Remember for this car"; checked: true }
+        KfpsCheckBox {
+            id: remember
+            visible: popup.choosing
+            text: "Remember for this car"
+            toolTipText: "Reuse this source when the same model is available for this car."
+            checked: true
+        }
         Text {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
@@ -66,6 +73,7 @@ Popup {
             Layout.fillWidth: true
             visible: popup.choosing
             text: "Use selected source"
+            toolTipText: "Continue with this installation's car model."
             iconName: "source-check"
             enabled: source.currentIndex > 0 && !popup.service.running
             onClicked: popup.service.choosePackageModel(popup.decision.choices[source.currentIndex - 1], remember.checked)
@@ -74,6 +82,7 @@ Popup {
             Layout.fillWidth: true
             visible: !popup.choosing
             text: "Link FH6 folder"
+            toolTipText: "Choose a local FH6 folder containing the package's exact car model."
             iconName: "folder"
             onClicked: { popup.service.cancelPackageModel(); popup.service.chooseGameFolder() }
         }
@@ -81,6 +90,7 @@ Popup {
             Layout.fillWidth: true
             text: "Cancel"
             iconName: "chevron-left"
+            toolTipText: "Close without changing the model source for this package."
             onClicked: popup.service.cancelPackageModel()
         }
     }

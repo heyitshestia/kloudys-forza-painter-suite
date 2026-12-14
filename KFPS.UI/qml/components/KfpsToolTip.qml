@@ -44,6 +44,7 @@ ToolTip {
     background: Item {
         AngularControlFrame {
             anchors.fill: parent
+            active: root.visible && Theme.angularControlsEnabled
             fillColor: Theme.surfaceRaised
             borderColor: Theme.primary
             accentColor: Theme.signalSecondary

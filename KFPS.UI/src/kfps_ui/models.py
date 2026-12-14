@@ -28,6 +28,11 @@ class DictListModel(QAbstractListModel):
         name = self._role_ids.get(role)
         return self._rows[index.row()].get(name) if name else None
 
+    def replace_if_changed(self, rows: list[dict[str, Any]]):
+        """Avoid discarding view delegates when a refreshed snapshot is identical."""
+        if self._rows != rows:
+            self.replace(rows)
+
     def replace(self, rows: Iterable[dict[str, Any]]):
         self.beginResetModel()
         self._rows = [dict(row) for row in rows]

@@ -462,6 +462,53 @@ class SessionIntegrationTests(unittest.TestCase):
         APP.processEvents()
         self.assertIn("Studio", session.staged)
 
+    def test_rapid_tab_switches_batch_references_and_close_still_captures(self):
+        session = self.configure()
+        editor = self.owner("Editor")
+        studio = self.owner("Studio")
+
+        def finish():
+            session.accept("Editor", editor, session.inflight["Editor"], json.dumps({"dirty": True}))
+            self.studio_reply(session, studio)
+
+        finish()
+        editor.page.calls.clear()
+        studio.page.calls.clear()
+        for name in ("KFPS", "Editor", "Studio") * 12:
+            self.shell.tabs.setCurrentIndex(self.shell._index(name))
+        self.assertFalse(editor.page.calls or studio.page.calls)
+        self.assertTrue(session._selection_timer.isActive())
+        session._selection_timer.start(0)
+        APP.processEvents()
+        for owner in (editor, studio):
+            self.assertEqual(len(owner.page.calls), 1)
+        finish()
+        self.shell.show_surface("KFPS", background=True)
+        self.assertTrue(session._selection_timer.isActive())
+        self.shell.sessionClosePreparing.emit()
+        self.assertFalse(session._selection_timer.isActive())
+        self.assertEqual(set(session.inflight), {"Editor", "Studio"})
+        finish()
+        self.assertTrue(self.store.read()["surfaces"]["Editor"]["dirty"])
+
+    def test_deferred_tab_snapshot_does_not_follow_retired_owner_or_reload(self):
+        session = self.configure()
+        owner = self.owner("Studio")
+        self.studio_reply(session, owner)
+        self.shell.show_surface("KFPS", background=True)
+        owner.page.loadStarted.emit()
+        session._capture_selection()
+        self.assertNotIn("Studio", session.inflight)
+        owner.page.loadFinished.emit(True)
+        self.shell.show_surface("Studio", background=True)
+        self.studio_reply(session, owner)
+        self.shell.show_surface("KFPS", background=True)
+        self.shell._retire_surface("Studio", owner)
+        calls = len(owner.page.calls)
+        session._capture_selection()
+        self.assertEqual(len(owner.page.calls), calls)
+        self.assertNotIn("Studio", session.current)
+
     def test_no_inactive_poll_and_no_periodic_capture_when_off(self):
         session = self.configure()
         editor = self.owner("Editor")
@@ -813,7 +860,9 @@ class StudioSessionProbeTests(unittest.TestCase):
         self.assertTrue((car / "prepared.json").is_file(), "Prepared car fixture is required")
         with patch.object(sys, "path", [str(lab / "src"), str(lab / "src/kfps_livery_lab"), *sys.path]):
             from kfps_livery_lab import server, source_editor, confirmation_preferences, language_preferences, preview_preferences, theme_context, car_workspace
+            from kfps_livery_lab import diagnostics
             from studio_host import StudioHost
+            import studio_window
         h = SessionIntegrationTests("runTest")
         h.setUp()
         backend = second = second_shell = None
@@ -831,6 +880,8 @@ class StudioSessionProbeTests(unittest.TestCase):
 
         try:
             isolated_lab = h.root / "studio-lab"
+            patches.enter_context(patch.object(studio_window, "LAB", isolated_lab))
+            patches.enter_context(patch.object(diagnostics, "DEFAULT_ROOT", isolated_lab / "runs/diagnostics"))
             for module in (server, confirmation_preferences, language_preferences, preview_preferences, theme_context, car_workspace):
                 patches.enter_context(patch.object(module, "LAB_ROOT", isolated_lab))
             patches.enter_context(patch.object(source_editor, "LAB", isolated_lab))
@@ -872,6 +923,30 @@ class StudioSessionProbeTests(unittest.TestCase):
                 expected = self.js(owner, "window.__liveryLab.getProject()")
                 self.assertEqual(len(expected["vinyls"][0]["shapes"]), 12)
                 self.assertEqual(expected["placements"][0]["x"], 123)
+                if not cross_car:
+                    # Measure the actual retained 2D section, not the independent 3D framebuffer.
+                    self.async_js(owner, """
+                        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+                        const ctx=document.getElementById('sectionCanvas').getContext('2d');
+                        const clear=ctx.clearRect;
+                        window.sectionPaints=0;
+                        ctx.clearRect=function(...args){window.sectionPaints++;return clear.apply(this,args)};
+                        window.resetPaintProbe=()=>{ctx.clearRect=clear};
+                    """)
+                    for changed in (False, True):
+                        h.shell.tabs.setCurrentIndex(h.shell._index("KFPS"))
+                        self.wait(lambda: self.js(owner, "document.hidden") is True)
+                        if changed:
+                            self.js(owner, "window.dispatchEvent(new CustomEvent('kfps-theme-applied'))")
+                        h.shell.tabs.setCurrentIndex(h.shell._index("Studio"))
+                        self.wait(lambda: self.js(owner, "document.hidden") is False)
+                        paints = self.async_js(owner, """
+                            await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+                            return window.sectionPaints;
+                        """)
+                        self.assertEqual(paints, int(changed))
+                    self.js(owner, "window.resetPaintProbe()")
+                    self.assertEqual(self.js(owner, "window.__liveryLab.getProject()"), expected)
                 session.restoreEnabled = True
                 session.capture("Studio")
                 self.wait(lambda: session.current.get("Studio", {}).get("project") == ref["project"])

@@ -35,6 +35,27 @@ callbacks, stop timers, terminate owned subprocesses, and then release models.
 announcement ticker, version status, and process-wide modal state. Functional
 pages live under `qml/pages`; reusable controls live under `qml/components`.
 
+Sidebar pages are loaded on demand and retained after their first visit.
+While a visible route or its My Cars panel is loading, `PageLoadTimer`
+gives Qt short extra construction slices on the UI thread, using the
+window's own incubation controller. It stops on completion, failure,
+cancellation or hiding. Unused frame geometry isn't created for controls
+that don't draw it. Ready pages do not fade in from transparent; during
+rapid navigation only the first themed transition plays.
+
+My Cars pauses its search immediately and retains the grid (including
+an in-progress rebuild) for five seconds before detaching the model and
+releasing delegates. Later returns rebuild asynchronously and reposition
+the current selection when visible. The grace period applies to the car
+browser only; it does not keep a 3D preview or its worker alive.
+
+The workspace switches between existing KFPS, Editor and Studio surfaces.
+Routine tab-selection snapshots are grouped after 250 ms of quiet. Initial
+capture, load/restore, explicit activity and close keep their own immediate
+paths. This does not delay autosave. Editor can reuse a finished Fabric
+frame and Studio its unchanged 2D section; pending draws and trimmed caches
+still resume on return. Studio's 3D framebuffer has a separate lifecycle.
+
 Large interaction surfaces should move coherent behavior into named components.
 For example, `OutputExplorerContextMenus.qml` owns Outputs right-click and move
 menus while `JsonPage.qml` retains page flow and dialogs. Components communicate

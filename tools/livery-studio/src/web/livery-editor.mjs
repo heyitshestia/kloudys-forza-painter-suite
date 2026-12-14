@@ -175,6 +175,7 @@ const sources = new Map(), history = createHistory(100,MAX_VINYLS*2);
 let activeQuality='balanced';
 let previewAllocationBlocked=false;
 let inactivePreviewTimer=null,previewCachesReleased=false;
+let previewFramePending=false;
 let previewExpiresAt=0,lastPreviewVisibleAt=-Infinity;
 const previewDeviceMemory=Number(globalThis.navigator?.deviceMemory);
 const inactivePreviewBudget=(previewDeviceMemory>0&&previewDeviceMemory<=4?32:96)*1024*1024;
@@ -800,7 +801,11 @@ function handlePreviewVisibility() {
   clearTimeout(inactivePreviewTimer);inactivePreviewTimer=null;
   if(disposed)return;
   if(document.hidden){
-    if(queued)cancelAnimationFrame(queued);queued=0;
+    if(queued){
+      cancelAnimationFrame(queued);
+      queued=0;
+      previewFramePending=true;
+    }
     previewExpiresAt=Date.now()+(Date.now()-lastPreviewVisibleAt<15000?60000:30000);
     inactivePreviewTimer=setTimeout(trimInactivePreview,5000);
   }else if(config){
@@ -808,8 +813,11 @@ function handlePreviewVisibility() {
     if(previewCachesReleased){
       previewCachesReleased=false;
       [sectionCanvas.width,sectionCanvas.height]=previewQuality(activeQuality).size;
+      previewFramePending=true;
     }
-    schedule();
+    // The section canvas survives a brief tab switch. The 3D viewer
+    // resumes its own drawing buffer independently.
+    if(previewFramePending||dirtySections.size)schedule();
   }
 }
 function drawSection(name,quality=activeQuality,cache=sectionCanvases,rasters=images,layout=project) {
@@ -849,7 +857,7 @@ function paintSection(section,quality=activeQuality,cache=sectionCanvases,raster
   atlasContext.restore();
 }
 function drawSelection() {
-  if(document.hidden)return;
+  if(document.hidden){previewFramePending=true;return;}
   const scale=previewQuality(activeQuality).scale;
   sectionContext.setTransform(scale,0,0,scale,0,0); sectionContext.clearRect(0,0,2048,1024);
   const surface = sectionCanvases.get($('section').value); if (surface) sectionContext.drawImage(surface,0,0,2048,1024);
@@ -871,7 +879,9 @@ function drawSelection() {
   sectionContext.moveTo(point[0],point[1]-20); sectionContext.lineTo(point[0],point[1]+20); sectionContext.stroke();
 }
 function schedule() {
-  if (queued || disposed || document.hidden || !canPreview()) return;
+  if (disposed) return;
+  previewFramePending=true;
+  if (queued || document.hidden || !canPreview()) return;
   queued = requestAnimationFrame(() => {
     queued = 0; if (disposed || document.hidden || !canPreview()) return;
     const start = performance.now();
@@ -887,6 +897,7 @@ function schedule() {
     for (const section of config.sections) if (dirtySections.has(section.section)) paintSection(section);
     if (dirtySections.size && isSceneReady()) { updatePaintCanvas(atlas,activeQuality,previewMemory().canvasGpu); metrics.paintUpdates++; }
     dirtySections.clear(); drawSelection();
+    previewFramePending=false;
     if(previewAllocationBlocked){previewAllocationBlocked=false;qualityStatus('');}
     if(drag||transform)surface?.refresh();
     metrics.lastComposeMs=performance.now()-start; metrics.maxComposeMs=Math.max(metrics.maxComposeMs,metrics.lastComposeMs);
