@@ -18,16 +18,16 @@ Run evidence and pre-edit backups: `runtime/offline-transfer-20261020/steam/`.
 - The existing decoder successfully reads owned native FH5 groups with no
   structural warnings. Both v4 and v6 headers occur locally; only validated,
   unpublished, owned templates are acceptable.
-- FLS's [header format](https://github.com/Arstz/ForzaLiveryStudio/blob/main/docs/HEADER.md)
-  documents v4 for FH4 and v6 for FH5, with the same bounded draft tail.
-  Its [group format](https://github.com/Arstz/ForzaLiveryStudio/blob/main/docs/CGROUP.md)
-  describes the shared payload wrapper. These are format references, not copied
-  implementation. FLS is AGPL-3.0; no FLS source is incorporated.
 - Additive files are preferable to replacing an existing vinyl. Steam's
   `remotecache.vdf`, game profiles and cloud metadata must not be edited.
-- A destination is selected through an owned template header, not guessed from
-  the first installed account. Foreign, locked, published, malformed or linked
-  templates are refused. FH4 requires v4; FH5 accepts v4/v6 and emits v6.
+- FH4 uses a user-selected header. FH5 discovers accounts and checks the newest
+  qualifying owned draft within each account, never choosing a profile by age.
+  Foreign, locked, published, malformed or linked templates are refused.
+  FH4 requires v4; FH5 accepts v4/v6 and emits v6.
+- Some folder drafts repeat the layer count after the asset ID.
+  FH5 Steam can read that exact extended v6 layout as identity evidence only.
+  It does not emit folder metadata into Steam saves or assume all 75-byte
+  tails are safe. WGS emits the short v6 layout with its own prefix.
 - No local FH4 Steam save is available. Synthetic v4 tests are not proof of FH4
   native game acceptance. Neither game's cloud acceptance can be proven by a
   file round trip alone.
@@ -36,19 +36,23 @@ Run evidence and pre-edit backups: `runtime/offline-transfer-20261020/steam/`.
 
 The actual missing functionality is the Steam destination writer, not another
 vinyl encoder. Reuse the newly validated group codec and existing scan/export
-path. Do not change WGS transactions or live-memory behavior. If native files do
+path. Keep live-memory behavior separate. If native files do
 not satisfy a verified format, fail with guidance rather than inventing fields.
 
 ## Usage
 
 1. In the game, save a small, unpublished vinyl of your own.
-2. Close the game, finish Steam cloud synchronization, then exit Steam.
-3. In KFPS, select the JSON in Outputs and choose FH4 or FH5 under Offline game.
+2. FH5 and Steam can stay open. Avoid saving or syncing during import.
+   For FH4 only, close the game, finish Steam cloud synchronization and exit Steam.
+3. In Outputs, select the JSON, choose **Send to game** > **Game saves**,
+   then choose FH4 or FH5 under Offline game.
 4. Set Import to **Steam (Test)** and click the import button.
-5. Confirm the warning and select your saved vinyl's `.header`. Its folder is
+5. FH5 finds the account automatically. If there are multiple profiles, choose
+   the intended account. No scan or file selection is needed.
+   For FH4 only, confirm the warning and select your saved vinyl's `.header`. Its folder is
    `Steam/userdata/<Steam user>/<app ID>/remote/<Xbox account>/`.
    App IDs: FH4 `1293830`, FH5 `1551360`. The selected vinyl is not replaced.
-6. Start Steam and check My Vinyl Groups. Verify groups, masks, transforms and
+6. Reopen My Vinyl Groups. Verify groups, masks, transforms and
    colours, save the result in-game, restart, then Scan Saves to round-trip it.
 
 Scanning/export already reads both stores and does not require the import store
@@ -116,7 +120,7 @@ labelled test destinations, not a claim of native/cloud qualification.
 - `tools/cgroup/steam_offline.py`: explicit destination validation and transaction.
 - `tools/cgroup/horizon_vinyl_header.py`: shared FH4/FH5 bounded draft metadata.
 - `tools/cgroup/fh5_offline.py`: compatibility wrappers using the shared metadata;
-  WGS transaction behavior is unchanged.
+  FH5 also checks the Xbox index before publishing or rolling back changes.
 - `KFPS.UI/src/kfps_ui/cgroup_library_service.py`, `game_adapters/registry.py`:
   Steam dispatch, process guard and capability/help text.
 - `KFPS.UI/qml/pages/JsonPage.qml`: theme-compatible import destination selector.

@@ -35,9 +35,11 @@ class HelpAccuracyTests(unittest.TestCase):
         self.assertTrue(ADAPTERS["fh5"].capabilities.offline_export)
         self.assertTrue(ADAPTERS["fh5"].capabilities.offline_import)
         for phrase in ("experimental", "steam (test)", "microsoft store/xbox wgs",
-                       "exit steam", "cloud synchronization", "in-game testing",
-                       "owned layergroup_", "remotecache.vdf"):
+                       "fh5 and steam can stay open", "cloud synchronization", "in-game testing",
+                       "personal vinyl automatically", "remotecache.vdf"):
             self.assertIn(phrase, self.text("export-games"))
+        self.assertIn("exit steam", self.text("export-games"))  # FH4 only
+        self.assertNotIn("close fh5", self.text("export-games"))
 
     def test_free_transfers_keep_game_specific_save_guards(self):
         text = self.text("export-games")

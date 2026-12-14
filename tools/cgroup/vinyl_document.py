@@ -237,7 +237,10 @@ def encode_vinyl_document(document: dict, target_game: str = "fh6") -> tuple[byt
         raise ValueError("Offline vinyl encoding requires FH3, FH4, FH5, FH6 or FM8.")
     early = target_game == "fh3"
     shapes = document.get("shapes") if isinstance(document, dict) else None
-    if not isinstance(shapes, list) or not shapes or len(shapes) > MAX_LAYERS:
+    # Legacy FH5 inputs may include one transparent canvas. Let the normal
+    # encoder validate it and skip it, but never emit an extra layer or mask.
+    input_limit = MAX_LAYERS + 1 if target_game == "fh5" else MAX_LAYERS
+    if not isinstance(shapes, list) or not shapes or len(shapes) > input_limit:
         raise ValueError(f"A vinyl must contain between 1 and {MAX_LAYERS} shapes.")
     records = []
     identities = {}
@@ -280,6 +283,8 @@ def encode_vinyl_document(document: dict, target_game: str = "fh6") -> tuple[byt
             raise ValueError(f"Shape {index + 1} cannot be represented in a native vinyl.") from exc
     if not records:
         raise ValueError("The vinyl contains no visible shapes.")
+    if len(records) > MAX_LAYERS:
+        raise ValueError(f"A vinyl must contain between 1 and {MAX_LAYERS} shapes.")
     expected = [item[0] for item in records]
     warnings = []
     root = None

@@ -118,12 +118,11 @@ ADAPTERS: Dict[str, GameAdapter] = {
             "FH5's first save-library scan can take time with many vinyls because each group is decoded and its "
             "preview is prepared. Later scans reuse cached previews."
         ),
-        offline_import_summary="Experimental FH5 WGS or Steam import with a verified account backup.",
+        offline_import_summary="Finding your FH5 account and verifying a personal vinyl...",
         offline_import_help=(
-            "Test-only Microsoft Store/Xbox WGS import: close FH5, wait for cloud sync, and select your own "
-            "vinyl's active container.N. Adds a new vinyl after backing up the account slot; native game/cloud "
-            "acceptance is unverified. Steam users can choose Steam (Test) and select an owned vinyl header. "
-            "Helium and PGS writes are not supported."
+            "FH5 can stay open. Choose Steam or Microsoft Store/Xbox. KFPS finds your account, backs it up "
+            "and adds a new vinyl. Avoid saving or syncing during import. Reopen My Vinyl Groups to check. "
+            "In-game visibility and cloud sync are unverified. Helium and PGS writes are not supported."
         ),
     ),
     "fh4": GameAdapter(

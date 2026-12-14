@@ -1,5 +1,12 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.12
+
+- FH5 imports work a lot more like FH6 now. Pick your vinyl in Outputs, hit Send to game, then Game saves, FH5 and your store. No more digging through save files.
+- You'll need one vinyl of your own saved in FH5 that you haven't shared. KFPS finds it, backs up your save and adds a new vinyl. It won't replace the one you made.
+- Your old JSONs still work. Fixed an issue where some of them wouldn't get a thumbnail and the import would fail.
+- FH5 can stay open. Just let it finish saving and syncing first. Steam and Xbox are still marked as tests, so check My Vinyl Groups afterwards.
+
 ## 3.2.11
 
 - Pick a vinyl in Outputs and hit Send to game. You'll see what you're importing and where it's going. Pick Game saves or Live game from there.

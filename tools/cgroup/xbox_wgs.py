@@ -523,10 +523,34 @@ def _write_bytes_fsync(path: Path, data: bytes) -> None:
         os.fsync(handle.fileno())
 
 
-def _replace_bytes_fsync(path: Path, data: bytes) -> None:
+def _check_idle_index(path: Path, expected: bytes) -> None:
+    # The slot mutex coordinates KFPS only. Exclude writers during the final
+    # comparison. Windows requires releasing this handle before os.replace.
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    GENERIC_READ, SHARE_READ, OPEN_EXISTING = 0x80000000, 1, 3
+    handle = kernel.CreateFileW(str(path), GENERIC_READ, SHARE_READ, None, OPEN_EXISTING, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise WgsConcurrentChangeError("FH5 save index is busy or unavailable. Wait for saving to finish and retry.")
+    try:
+        if path.is_symlink() or path.is_junction() or path.read_bytes() != expected:
+            raise WgsConcurrentChangeError("FH5 save index changed during import. Its newer contents were retained.")
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _replace_bytes_fsync(path: Path, data: bytes, *, expected: bytes | None = None) -> None:
     temp = path.with_name(f".{path.name}.kfps-{uuid.uuid4().hex}.tmp")
     try:
         _write_bytes_fsync(temp, data)
+        if expected is not None:
+            _check_idle_index(path, expected)
         os.replace(temp, path)
     finally:
         try:
@@ -569,11 +593,13 @@ def create_wgs_layer_group(
     now: datetime | None = None,
     check_ready: Callable[[], None] | None = None,
     verify: Callable[[Path, Path, Path], None] | None = None,
+    guard_index: bool = False,
+    check_copy: Callable[[], None] | None = None,
 ) -> WgsCreateResult:
     """Create and verify a new WGS layer-group container.
 
-    The caller must ensure the game is closed. check_ready may raise for a
-    cancellation or game start; it is checked before publishing the index.
+    The caller supplies game-specific readiness checks. FH5 also guards
+    index replacement against competing writes during commit and rollback.
     verify runs on staged and committed files, inside the rollback boundary.
     """
 
@@ -585,7 +611,7 @@ def create_wgs_layer_group(
         return _create_wgs_layer_group_locked(
             slot, template, cgroup_data=cgroup_data, header_data=header_data,
             thumbnail_data=thumbnail_data, backup_root=backup_root, now=now,
-            check_ready=check_ready, verify=verify,
+            check_ready=check_ready, verify=verify, guard_index=guard_index, check_copy=check_copy,
         )
 
 
@@ -593,6 +619,7 @@ def _create_wgs_layer_group_locked(
     slot: Path, template: WgsLayerGroup, *, cgroup_data: bytes, header_data: bytes,
     thumbnail_data: bytes, backup_root: Path | str, now: datetime | None,
     check_ready: Callable[[], None] | None, verify: Callable[[Path, Path, Path], None] | None,
+    guard_index: bool, check_copy: Callable[[], None] | None,
 ) -> WgsCreateResult:
     def ready() -> None:
         if check_ready is not None:
@@ -678,10 +705,16 @@ def _create_wgs_layer_group_locked(
         raise WgsConcurrentChangeError("WGS save changed during preflight; no import was written")
     backup = _unique_backup_path(backup_root, slot, moment)
 
+    # Full snapshots bracket the copy. FH5 checks cancellation per file
+    # without rehashing the same profile index and group for every blob.
+    if check_copy is not None:
+        ready()
+    copy_ready = check_copy or ready
+
     def copy_checked(source, destination):
-        ready()
+        copy_ready()
         result = shutil.copy2(source, destination)
-        ready()
+        copy_ready()
         return result
 
     shutil.copytree(slot, backup, copy_function=copy_checked)
@@ -725,7 +758,7 @@ def _create_wgs_layer_group_locked(
         ready()
         if _slot_snapshot(slot, exclude=(final_folder,)) != original_snapshot:
             raise WgsConcurrentChangeError("WGS save changed immediately before index publication")
-        _replace_bytes_fsync(index_path, new_index_bytes)
+        _replace_bytes_fsync(index_path, new_index_bytes, expected=original_index_bytes if guard_index else None)
 
         verified_index = read_wgs_index(slot)
         if verified_index != new_index or index_path.read_bytes() != new_index_bytes:
@@ -773,7 +806,7 @@ def _create_wgs_layer_group_locked(
                     expected["containers.index"] = (len(new_index_bytes), hashlib.sha256(new_index_bytes).hexdigest())
                     if _slot_snapshot(slot, exclude=(final_folder,)) != expected:
                         raise WgsConcurrentChangeError("Another writer changed the slot; automatic rollback stopped")
-                    _replace_bytes_fsync(index_path, original_index_bytes)
+                    _replace_bytes_fsync(index_path, original_index_bytes, expected=new_index_bytes if guard_index else None)
                 elif current_index != original_index_bytes:
                     raise WgsConcurrentChangeError("Another writer changed the index; automatic rollback stopped")
                 if index_path.read_bytes() != original_index_bytes:

@@ -94,7 +94,7 @@ def _shape_word_from_shape(shape: dict, type_code: int) -> int:
 
 def _looks_like_typecode_preview(path: Path) -> bool:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return False
     return payload_uses_typecodes(payload)
@@ -461,7 +461,7 @@ def _render_primitive_preview(path: Path, max_size: int = PREVIEW_MAX, transpare
 
 def _render_typecode_preview(path: Path, max_size: int = PREVIEW_MAX, transparent_background: bool = False) -> bytes | None:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return None
     shapes = payload.get("shapes") if isinstance(payload, dict) else None

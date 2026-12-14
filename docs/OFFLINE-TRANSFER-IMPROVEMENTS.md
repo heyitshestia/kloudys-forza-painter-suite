@@ -95,13 +95,9 @@ names and omitted an outer placement wrapper. The recovered editor hierarchy
 was explicitly accepted. Direct full-car authoring remains a separate
 experimental qualification; section-vinyl success does not unlock it.
 
-### Latest FLS Review and Save Locations (2026-10-21)
+### Save Locations (2026-10-21)
 
-FLS was fetched to `0a202d19b3991a6cb3d714ffd10cbe824e932ce9`, three commits
-after the previous transfer audit. The changes reorganize framing/encoding;
-they do not justify replacing KFPS's game-verified FH6 encoder. No AGPL source
-was copied. The current FLS shortcut chooses the newest C-drive PGS slot; KFPS
-retains multi-drive, multi-account discovery and explicit write destinations.
+KFPS retains multi-drive, multi-account discovery and explicit write destinations.
 
 - FH6/PGS scanning now accepts a selected GameSave root, PGS root, account,
   save slot, ContainersRoot or individual LayerGroup folder. Subfolder scans
@@ -118,9 +114,8 @@ retains multi-drive, multi-account discovery and explicit write destinations.
   configured native or Chrome editor. Unsaved-work confirmation and scoped
   file access remain enforced; the source JSON is not overwritten.
 
-FLS's FH5 WGS writer replaces a selected slot. KFPS keeps its additive,
-backed-up transaction instead. Neither FLS support nor our synthetic checks
-establish game/cloud acceptance for KFPS's FH4/FH5 experimental import paths.
+Synthetic save tests can verify file structure but cannot establish game or
+cloud acceptance for the experimental FH4 and FH5 import paths.
 
 1. Complete: preserve ordered nested vinyl groups through native save and editor JSON
    round trips. Verify geometry, colour, masks, shape identity and layer order
@@ -131,18 +126,13 @@ establish game/cloud acceptance for KFPS's FH4/FH5 experimental import paths.
 3. Complete: real application paths and synthetic-save regression tests.
    Remaining in-game qualification gaps are listed below. No real save writes.
 4. Complete as labelled test paths: FH4/FH5 Steam import destinations, with
-   explicit template/account selection and verified additive transactions.
+   verified additive transactions. FH5 now finds eligible vinyls automatically.
    See [Steam workflow and evidence](FH45-STEAM-OFFLINE.md).
 
 ## Design and Provenance
 
-FLS reference: https://github.com/Arstz/ForzaLiveryStudio/tree/0a202d19b3991a6cb3d714ffd10cbe824e932ce9
-Its AGPL implementation is not copied. Format observations from `docs/CGROUP.md`
-are checked against KFPS's pre-existing decoder and independently generated
-fixtures. KFPS keeps its existing architecture and MIT implementation.
-
-Alternatives: replacing the transfer stack with FLS would introduce a licensing
-and architecture change; preserving original native bytes would fail after edits.
+KFPS checks the format against its native decoder and independently generated
+fixtures. Retaining the original bytes alone would not reflect subsequent edits.
 The selected approach retains the KFPS flat shape representation, carries its
 existing optional editor group paths, and emits identity-transform native groups.
 Geometry remains in the leaves. Interleaved editor groups must not reorder art.
@@ -194,9 +184,9 @@ review-found malformed-mask coercion was fixed and regression-tested.
   full-slot backup, cooperative writer locking, repeated readiness checks and
   semantic verification inside rollback. Steam (Test) now adds a separate
   destination using an explicitly selected owned draft header.
-- FH5: **FH5 WGS Import (Test)** adds a new group to the explicitly selected
-  account. It does not replace the selected donor. The 53-byte v4/v6 draft
-  header and equal-GUID three-blob WGS layout are required; unknown formats fail
+- FH5: **FH5 Xbox Import (Test)** adds a new group using an automatically
+  verified personal vinyl. It does not replace the donor. The 53-byte v4/v6 draft
+  header tail and equal-GUID three-blob WGS layout are required; unknown formats fail
   closed. Native/cloud acceptance is not yet qualified. Steam (Test) is now
   available; Helium/PGS writes remain unavailable. Live import stays available.
 - Studio: exporting a section as vinyl JSON keeps each placed vinyl together
@@ -205,15 +195,16 @@ review-found malformed-mask coercion was fixed and regression-tested.
 
 ## Manual Qualification
 
-1. Start KFPS normally; select a small grouped JSON with a known mask.
+1. In Outputs, select a small grouped JSON with a known mask and choose
+   **Send to game** > **Game saves**.
 2. Use its existing offline import for FH4, FH6 or FM8. FH4 WGS still requires
    the game closed; additive FH6/FM8 imports still allow it to remain open.
-3. For FH5 Microsoft Store/Xbox only, save a small owned test vinyl in-game,
-   close the game and wait for cloud sync. Choose FH5 WGS Import (Test), read the
-   confirmation and select that vinyl's active container.N beneath
-   `%LOCALAPPDATA%/Packages/Microsoft.624F8B84B80_8wekyb3d8bbwe/SystemAppData/wgs/`.
-   Do not pick containers.index or a different account. Unsupported selections
-   do not fall back to another account. The result reports its backup location.
+3. For FH5 Microsoft Store/Xbox, choose FH5 Xbox Import (Test). The game
+   can stay open. Avoid saving or syncing during import. KFPS finds an owned
+   draft and asks only when multiple accounts exist. If necessary, save one
+   small personal vinyl and retry. The result reports its backup location.
+   On Windows, the final writer check must release its handle before atomic
+   replacement, so a racing external save cannot be ruled out completely.
 4. Check the imported artwork in-game for visibility, shape order, transforms,
    group behavior and mask clipping; save it there. Scan the save library again
    and reopen the exported JSON in the editor. Group names become generic because
@@ -222,7 +213,7 @@ review-found malformed-mask coercion was fixed and regression-tested.
 5. In Studio, export a side containing two placed vinyls, open the section JSON
    in the editor and verify two separate placement groups before importing it.
 6. For FH4/FH5 Steam, follow [the Steam test workflow](FH45-STEAM-OFFLINE.md#usage).
-   Close the game, finish synchronization and exit Steam before the file transaction.
+   Only FH4 requires closing the game and exiting Steam before import.
 
 Do not publish this as universally game-qualified on the strength of synthetic
 tests. A changing WGS save aborts; a failed/conflicting rollback reports retained
@@ -231,7 +222,7 @@ paths. No automatic restore over newer cloud data, and no power-loss journal.
 ## Artifact and Change Index
 
 - Encoding and grouping: tools/cgroup/{vinyl_document,cgroup_codec,forza_source_decoder}.py.
-- Transactions/FH5: tools/cgroup/{xbox_wgs,fh5_offline}.py.
+- Transactions/FH5: tools/cgroup/{xbox_wgs,fh5_offline,fh5_destination}.py.
 - Steam follow-up: tools/cgroup/{steam_offline,horizon_vinyl_header}.py, import
   destination UI and test_steam_offline_transfer.py. Details and hashes under
   runtime/offline-transfer-20261020/steam/.

@@ -1,8 +1,8 @@
 """Bounded, additive FH5 WGS imports; no discovery, UI, or Steam writes.
 
-Uses KFPS's existing v14/v4 WGS writer, not FLS's replacement implementation.
+Uses KFPS's existing v14/v4 WGS writer.
 Native FH5 acceptance of new registrations still requires game qualification.
-The caller owns the game-closed/cloud-idle gate and supplies validated artwork.
+The caller supplies validated artwork. Concurrent save changes abort publication.
 """
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def inspect_fh5_wgs_target(descriptor_path: Path | str) -> FH5WgsTarget:
 def build_fh5_vinyl_header(target: FH5WgsTarget, title: str, layer_count: int) -> bytes:
     """Build a fresh minimal v6 draft using only the selected account's identity."""
     try:
-        return build_vinyl_header(target.header, title, layer_count, "fh5")
+        return build_vinyl_header(target.header, title, layer_count, "fh5", fh5_wgs=True)
     except ValueError as exc:
         raise WgsFormatError(str(exc)) from exc
 
@@ -105,18 +105,21 @@ def create_fh5_wgs_layer_group(
     target: FH5WgsTarget, *, payload: bytes, header_data: bytes, thumbnail_data: bytes,
     expected_layers: int, backup_root: Path | str, check_ready: Callable[[], None], cancel_event=None,
 ) -> WgsCreateResult:
-    """Add, never replace. check_ready must raise unless game closed/cloud idle.
+    """Add, never replace. check_ready must raise if the operation is cancelled.
 
     Cancellation is honored through staging; index publication and verification
     finish as one non-cancellable section. A late cancel cannot report no writes.
     """
     if not callable(check_ready):
-        raise TypeError("An explicit game-closed/cloud-idle readiness check is required")
+        raise TypeError("An explicit readiness check is required")
 
-    def ready() -> None:
+    def check_cancel() -> None:
         if cancel_event is not None and cancel_event.is_set():
             raise CancelledError("FH5 import cancelled before publishing save files")
         check_ready()
+
+    def ready() -> None:
+        check_cancel()
         target.revalidate()
 
     ready()
@@ -154,4 +157,5 @@ def create_fh5_wgs_layer_group(
     return create_wgs_layer_group(
         target.group.slot_path, target.group, cgroup_data=wrap_payload(payload), header_data=header_data,
         thumbnail_data=thumbnail_data, backup_root=backup_root, check_ready=ready, verify=verify,
+        guard_index=True, check_copy=check_cancel,
     )

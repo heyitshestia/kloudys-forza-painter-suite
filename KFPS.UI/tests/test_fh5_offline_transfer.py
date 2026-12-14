@@ -115,6 +115,7 @@ class FH5OfflineTransferTests(unittest.TestCase):
         self.assertEqual("cloud-revision", index.folders[0].cloud_id)
         self.assertEqual(456, index.unknown)
         header = fh5.parse_fh5_vinyl_header(result.header_path.read_bytes())
+        self.assertEqual(b"\x01" + bytes(27), result.header_path.read_bytes()[-53:-25])
         self.assertEqual((6, OWNER, "Fixture Owner", 2),
                          (header.version, header.creator_id, header.creator, header.layer_count))
         self.assertNotEqual(ASSET, header.asset_id)
@@ -220,10 +221,10 @@ class FH5OfflineTransferTests(unittest.TestCase):
         with self.assertRaises(wgs.WgsFormatError):
             fh5.inspect_fh5_wgs_target(self.descriptor)
 
-    def test_changed_selection_and_unready_game_abort(self):
+    def test_changed_selection_and_unready_account_abort(self):
         def unready():
-            raise ValueError("Close FH5")
-        with self.assertRaisesRegex(ValueError, "Close FH5"):
+            raise ValueError("Busy account")
+        with self.assertRaisesRegex(ValueError, "Busy account"):
             self.install(check_ready=unready)
         self.assert_original()
         self.target.group.header_path.write_bytes(header_bytes(creator="Renamed"))
@@ -259,13 +260,43 @@ class FH5OfflineTransferTests(unittest.TestCase):
 
     def test_late_cancel_returns_committed_result_not_cancelled(self):
         original = wgs._replace_bytes_fsync
-        def commit(path, data):
-            original(path, data)
+        def commit(path, data, **kwargs):
+            original(path, data, **kwargs)
             self.cancel.set()
         with patch.object(wgs, "_replace_bytes_fsync", side_effect=commit):
             result = self.install()
         self.assertTrue(result.cgroup_path.is_file())
         self.assertEqual(2, len(wgs.read_wgs_index(self.slot).folders))
+
+    def test_identity_validation_does_not_scale_with_backup_file_count(self):
+        for i in range(24):
+            (self.slot / f"extra-{i}").write_bytes(b"fixture")
+        with patch.object(fh5.FH5WgsTarget, "revalidate", autospec=True,
+                          side_effect=fh5.FH5WgsTarget.revalidate) as verify:
+            self.install()
+        self.assertGreaterEqual(verify.call_count, 4)
+        self.assertLess(verify.call_count, 12)
+
+    def test_open_index_writer_stops_publication_and_keeps_originals(self):
+        with (self.slot / "containers.index").open("r+b"), self.assertRaisesRegex(
+                wgs.WgsConcurrentChangeError, "busy"):
+            self.install()
+        self.assert_original()
+
+    def test_sync_during_index_staging_cannot_be_overwritten(self):
+        write = wgs._write_bytes_fsync
+        index = self.slot / "containers.index"
+
+        def race(path, data):
+            write(path, data)
+            if path.name.startswith(".containers.index."):
+                index.write_bytes(b"other writer")
+
+        with patch.object(wgs, "_write_bytes_fsync", side_effect=race), self.assertRaisesRegex(
+                wgs.WgsRecoveryRequiredError, "Safety backup"):
+            self.install()
+        self.assertEqual(b"other writer", index.read_bytes())
+        self.assertEqual(self.before, snapshot(next((self.root / "backups").iterdir())))
 
     def test_backup_corruption_prevents_any_save_write(self):
         original = shutil.copy2
@@ -360,10 +391,10 @@ class FH5OfflineTransferTests(unittest.TestCase):
     def test_failed_rollback_keeps_referenced_container_and_backup(self):
         original = wgs._replace_bytes_fsync
         self.original_decode = fh5.decode_forza_source
-        def replace(path, data):
+        def replace(path, data, **kwargs):
             if data == self.before["containers.index"]:
                 raise OSError("restore failed")
-            original(path, data)
+            original(path, data, **kwargs)
         with patch.object(wgs, "_replace_bytes_fsync", side_effect=replace), \
                 patch.object(fh5, "decode_forza_source", side_effect=self.fail_reopen), \
                 self.assertRaisesRegex(wgs.WgsRecoveryRequiredError, "Safety backup"):

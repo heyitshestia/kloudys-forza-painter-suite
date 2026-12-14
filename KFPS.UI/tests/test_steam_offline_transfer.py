@@ -144,6 +144,26 @@ class SteamOfflineTransferTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 steam.inspect_steam_target(self.header, "fh5")
 
+    def test_unknown_draft_layout_rejects_selected_template_before_reading_artwork_or_writing(self):
+        service = self.service()
+        good = self.header.read_bytes()
+        for bad, detail in ((good[:-1], "ending length: 52 bytes"),
+                            (good[:-25] + b"\x7f\x02" + good[-23:], "unrecognized draft marker")):
+            with self.subTest(detail=detail):
+                self.header.write_bytes(bad)
+                before = snapshot(self.account)
+                with patch.object(service, "_game_process_running", return_value=False), patch(
+                    "tools.cgroup.vinyl_document.encode_vinyl_json"
+                ) as encode, self.assertRaises(ValueError) as caught:
+                    service._create_steam_layer_group_install_work(self.source, "fh5", self.header)
+                message = str(caught.exception)
+                self.assertIn("without sharing it", message)
+                self.assertIn("Header v6:", message)
+                self.assertIn(detail, message)
+                encode.assert_not_called()
+                self.assertEqual(before, snapshot(self.account))
+                self.assertFalse((service.paths.runtime_root / "fh5-steam-import-backups").exists())
+
     def test_missing_sidecars_wrong_thumbnail_and_wrong_filename_are_rejected(self):
         thumb = self.header.with_suffix(".thumb.png")
         thumb.unlink()
@@ -294,7 +314,7 @@ class SteamOfflineTransferTests(unittest.TestCase):
             service = self.service()
             with patch("kfps_ui.cgroup_library_service.QMessageBox.question", return_value=QMessageBox.Yes), patch(
                 "kfps_ui.cgroup_library_service.QFileDialog.getOpenFileName", return_value=(str(header), "")
-            ), patch.object(service, "_game_process_running", return_value=False), patch(
+            ) as picker, patch.object(service, "_game_process_running", return_value=game == "fh5"), patch(
                 "kfps_ui.cgroup_library_service.game_discovery.discover_steam_remote_roots", return_value=[account.parent]
             ):
                 service.createLayerGroupFromSelectedJson(str(self.source), game, "steam")
@@ -302,6 +322,7 @@ class SteamOfflineTransferTests(unittest.TestCase):
                 while service.running and time.monotonic() < deadline:
                     self.app.processEvents()
                     time.sleep(0.005)
+            self.assertEqual(picker.called, game == "fh4")
             self.assertFalse(service.running)
             self.assertEqual("Complete", service.status, service.summary)
             self.assertIn("cannot confirm", service.summary)
@@ -317,21 +338,21 @@ class SteamOfflineTransferTests(unittest.TestCase):
             documents = [json.loads(p.read_text(encoding="utf-8")) for p in exported]
             self.assertTrue(any(len(d.get("shapes", [])) == 6 for d in documents))
 
-    def test_cancelled_dialogs_unsupported_store_and_running_game_write_nothing(self):
+    def test_declined_fh5_cancelled_fh4_and_unsupported_store_write_nothing(self):
         service = self.service()
-        for answer in (QMessageBox.No, QMessageBox.Yes):
+        for game, answer in (("fh5", QMessageBox.No), ("fh4", QMessageBox.Yes)):
             with patch("kfps_ui.cgroup_library_service.QMessageBox.question", return_value=answer), patch(
                 "kfps_ui.cgroup_library_service.QFileDialog.getOpenFileName", return_value=("", "")
-            ):
-                service.createLayerGroupFromSelectedJson(str(self.source), "fh5", "steam")
+            ), patch("kfps_ui.cgroup_library_service.game_discovery.discover_steam_remote_roots", return_value=[]):
+                service.createLayerGroupFromSelectedJson(str(self.source), game, "steam")
             self.assertIsNone(service._future)
         service.createLayerGroupFromSelectedJson(str(self.source), "fh5", "unknown")
         service.createLayerGroupFromSelectedJson(str(self.source), "fh6", "steam")
         self.assertIsNone(service._future)
-        for process in ("ForzaHorizon5.exe", "steam.exe"):
+        for process in ("ForzaHorizon4.exe", "steam.exe"):
             with patch.object(service, "_game_process_running", side_effect=lambda name: name == process):
                 with self.assertRaisesRegex(ValueError, "exit Steam"):
-                    service._create_steam_layer_group_install_work(self.source, "fh5", self.header)
+                    service._create_steam_layer_group_install_work(self.source, "fh4", self.header)
         with patch.object(service, "_game_process_running", return_value=False), patch.object(
             service, "_render_save_thumb_bytes", return_value=None
         ), self.assertRaisesRegex(ValueError, "thumbnail"):

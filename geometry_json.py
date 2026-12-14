@@ -29,7 +29,7 @@ TYPE_ALIASES = {
 
 
 def load_geometry_payload(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def normalize_geometry_payload(payload):

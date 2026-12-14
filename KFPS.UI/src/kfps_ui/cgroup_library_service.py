@@ -14,10 +14,10 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from game_adapters import get_adapter, get_adapter_or_default, iter_adapters
 from game_adapters import discovery as game_discovery
@@ -30,6 +30,11 @@ from .lifecycle import discard_queued_events
 from .models import DictListModel
 from .preview_service import PreviewService
 from .qt_utils import safe_file_part
+
+if TYPE_CHECKING:
+    from tools.cgroup.fh5_destination import Destination
+    from tools.cgroup.fh5_offline import FH5WgsTarget
+    from tools.cgroup.steam_offline import SteamVinylTarget
 
 
 def _log_offline_encoding(service, report: dict) -> None:
@@ -153,7 +158,7 @@ class CGroupLibraryService(QObject):
         if store == "steam" and adapter.key in ("fh4", "fh5"):
             return f"{adapter.short_label} Steam Import (Test)"
         if adapter.key == "fh5":
-            return "FH5 WGS Import (Test)"
+            return "FH5 Xbox Import (Test)"
         if adapter.supports("offline_import"):
             return f"Offline Import to {adapter.short_label}"
         return f"{adapter.short_label} Offline Import Unavailable"
@@ -162,7 +167,7 @@ class CGroupLibraryService(QObject):
     @Slot(str, str, result=str)
     def offlineImportHelp(self, game: str, store: str = "wgs") -> str:
         adapter = get_adapter_or_default(game)
-        if store == "steam" and adapter.key in ("fh4", "fh5"):
+        if store == "steam" and adapter.key == "fh4":
             return (
                 "Select one of your own saved Steam vinyl headers. Adds a new vinyl after a verified account backup; "
                 "never replaces existing vinyls. Close the game, finish cloud sync and exit Steam first. "
@@ -304,7 +309,24 @@ class CGroupLibraryService(QObject):
             self.log.append(adapter.offline_import_help, "error")
             return
         destination = None
-        if store == "steam":
+        if game_key == "fh5":
+            try:
+                revision = self._source_revision(source)
+            except OSError:
+                self.log.append("The selected JSON is no longer available. Select it again.", "error")
+                return
+            label = "Steam" if store == "steam" else "Microsoft Store/Xbox"
+            answer = QMessageBox.question(
+                None, f"FH5 {label} import (Test)",
+                "Add this as a new vinyl? KFPS finds your account and backs it up first. "
+                "Existing vinyls are not replaced.\n\n"
+                "FH5 can stay open. Avoid saving or syncing during import. "
+                "Reopen My Vinyl Groups afterwards to check the result.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes or self._closed:
+                return
+        elif store == "steam":
             answer = QMessageBox.question(
                 None, f"Experimental {game_label} Steam import",
                 "This adds a new vinyl and keeps a verified backup of the selected Steam save account. "
@@ -325,28 +347,6 @@ class CGroupLibraryService(QObject):
             if not selected or self._closed:
                 return
             destination = Path(selected)
-        elif game_key == "fh5":
-            answer = QMessageBox.question(
-                None, "Experimental FH5 Microsoft Store/Xbox import",
-                "This adds a new vinyl and keeps a verified backup of the entire selected WGS account slot. "
-                "Game visibility and cloud synchronization are not yet confirmed. This destination is WGS, not Steam.\n\n"
-                "Close FH5 and wait for Xbox cloud synchronization to finish. Select the container.N file "
-                "of one of your own saved vinyl groups next. No existing vinyl will be replaced.\n\n"
-                "Is FH5 closed and synchronization finished, and do you want to test this import?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            )
-            if answer != QMessageBox.Yes or self._closed:
-                return
-            start = Path(os.environ.get("LOCALAPPDATA", str(self.paths.app_root))) / "Packages" / (
-                "Microsoft.624F8B84B80_8wekyb3d8bbwe/SystemAppData/wgs"
-            )
-            selected, _ = QFileDialog.getOpenFileName(
-                None, "Choose your FH5 vinyl's active container.N file",
-                str(start if start.exists() else self.paths.app_root), "WGS container (container.*)",
-            )
-            if not selected or self._closed:
-                return
-            destination = Path(selected)
         self._running = True
         self._active_game_key = game_key
         self._status = "Offline import"
@@ -355,10 +355,10 @@ class CGroupLibraryService(QObject):
         self.log.append(f"Offline import: creating a new {game_label} vinyl group in supported local save data...")
         self._pending_fh6_json = source if game_key == "fh6" else None
         self._cancel_event.clear()
-        if store == "steam":
+        if game_key == "fh5":
+            future = self._executor.submit(self._fh5_import_work, source, store, revision=revision)
+        elif store == "steam":
             future = self._executor.submit(self._create_steam_layer_group_install_work, source, game_key, destination)
-        elif game_key == "fh5":
-            future = self._executor.submit(self._create_fh5_layer_group_install_work, source, destination)
         else:
             future = self._executor.submit(self._create_folder_install_work, Path(source), game_key)
         self._future = future
@@ -478,6 +478,27 @@ class CGroupLibraryService(QObject):
     def _apply_result(self, result):
         if self._closed:
             return
+        if result.get("fh5_accounts"):
+            from tools.cgroup.fh5_destination import destination_label
+
+            choices = result["fh5_accounts"]
+            labels = [destination_label(item) for item in choices]
+            if len(set(labels)) != len(labels):
+                labels = [f"{label} / {item.evidence[0][0].parent}" for label, item in zip(labels, choices)]
+            label, ok = QInputDialog.getItem(
+                None, "FH5 import", "Multiple profiles found. Choose a verified account:",
+                labels, 0, False,
+            )
+            if self._closed:
+                return
+            if ok and label in labels:
+                self._future = self._executor.submit(
+                    self._fh5_import_work, result["source"], result["store"], choices[labels.index(label)],
+                    revision=result["revision"],
+                )
+                self._future.add_done_callback(self._emit_future_result)
+                return
+            result = {"cancelled": True, "message": "FH5 import cancelled. No files were written."}
         if result.get("choose_fh6_destination") and self._pending_fh6_json is not None:
             self._summary = result["error"]
             self._status = "Choose FH6 save folder"
@@ -514,9 +535,15 @@ class CGroupLibraryService(QObject):
                 f"skipped {self._skipped_count}."
             )
             self.log.append(self._summary)
+            if result.get("save_details"):
+                self.log.append(result["save_details"])
             if outputs:
                 self.jsons.refreshLibraryOutputs()
                 self.jsons.refreshRecent()
+        elif result.get("cancelled"):
+            self._status = "Cancelled"
+            self._summary = result["message"]
+            self.log.append(self._summary)
         else:
             self._status = "Failed"
             self._summary = result.get("error") or "C_group library scan failed."
@@ -1264,80 +1291,119 @@ class CGroupLibraryService(QObject):
         if self._cancel_event.is_set():
             raise concurrent.futures.CancelledError("FM8 import cancelled before committing save files.")
 
-    def _create_steam_layer_group_install_work(
-        self, json_path: Path, game_key: str, destination: Path | None,
+    def _check_fh5_import(self) -> None:
+        if self._cancel_event.is_set():
+            raise concurrent.futures.CancelledError("FH5 import cancelled before publishing save files.")
+
+    @staticmethod
+    def _source_revision(source: Path) -> tuple[int, ...]:
+        info = source.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def _fh5_import_work(
+        self, source: Path, store: str, target: Destination | None = None, *, revision: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
-        from tools.cgroup.steam_offline import create_steam_layer_group, inspect_steam_target
+        from tools.cgroup.fh5_destination import discover_destinations
+
+        self._check_fh5_import()
+        revision = revision or self._source_revision(source)
+        if target is None:
+            roots = (self._discover_fh5_steam_roots() if store == "steam"
+                     else game_discovery.discover_package_roots(get_adapter("fh5")))
+            targets, profiles = discover_destinations(roots, store, self._check_fh5_import)
+            if profiles > 1:
+                return {"fh5_accounts": targets, "source": source, "store": store, "revision": revision}
+            target, = targets
+        target.revalidate()
+        if self._source_revision(source) != revision:
+            raise ValueError("The selected JSON changed. Check the artwork and import it again.")
+        if store == "steam":
+            return self._create_steam_layer_group_install_work(source, "fh5", target)
+        return self._create_fh5_layer_group_install_work(source, target)
+
+    def _prepare_draft_artwork(self, source: Path, game: str) -> tuple[bytes, int, str, bytes]:
         from tools.cgroup.vinyl_document import encode_vinyl_json
+
+        # The encoder, title reader and thumbnail renderer open the JSON separately.
+        revision = self._source_revision(source)
+        payload, encoding = encode_vinyl_json(source, game)
+        _log_offline_encoding(self, encoding)
+        title = self._title_for_install_json(source)
+        thumbnail = self._render_save_thumb_bytes(source, "PNG")
+        if self._source_revision(source) != revision:
+            raise ValueError("The selected JSON changed. Check the artwork and import it again.")
+        if not thumbnail:
+            raise ValueError("A fresh vinyl thumbnail could not be rendered. No save files were changed.")
+        return payload, encoding["layers"], title, thumbnail
+
+    def _create_steam_layer_group_install_work(
+        self, json_path: Path, game_key: str, destination: Path | SteamVinylTarget | None,
+    ) -> dict[str, Any]:
+        from tools.cgroup.steam_offline import SteamVinylTarget, create_steam_layer_group, inspect_steam_target
 
         adapter = get_adapter_or_default(game_key)
 
         def ready():
             if self._cancel_event.is_set():
                 raise concurrent.futures.CancelledError("Steam import cancelled before publishing save files.")
-            if any(self._game_process_running(name) for name in (*adapter.process_names, "steam.exe")):
+            if game_key != "fh5" and any(self._game_process_running(name) for name in (*adapter.process_names, "steam.exe")):
                 raise ValueError(f"Close {adapter.short_label}, finish cloud sync, then exit Steam before offline import.")
 
         ready()
         if destination is None:
+            if game_key == "fh5":
+                return self._fh5_import_work(json_path, "steam")
             raise ValueError("Select your own Steam vinyl .header file using the Steam import destination.")
-        target = inspect_steam_target(destination, game_key)
-        payload, encoding = encode_vinyl_json(json_path, game_key)
-        _log_offline_encoding(self, encoding)
-        thumbnail = self._render_save_thumb_bytes(json_path, "PNG")
-        if not thumbnail:
-            raise ValueError("A fresh vinyl thumbnail could not be rendered. No save files were changed.")
+        target = destination if isinstance(destination, SteamVinylTarget) else inspect_steam_target(destination, game_key)
+        if target.game != game_key:
+            raise ValueError("The Steam account does not match the selected game.")
+        payload, count, title, thumbnail = self._prepare_draft_artwork(json_path, game_key)
         result = create_steam_layer_group(
-            target, payload=payload, title=self._title_for_install_json(json_path), thumbnail_data=thumbnail,
-            expected_layers=encoding["layers"], check_ready=ready,
+            target, payload=payload, title=title, thumbnail_data=thumbnail,
+            expected_layers=count, check_ready=ready,
             backup_root=self.paths.runtime_root / f"{game_key}-steam-import-backups",
         )
         self._save_cached_roots([target.account.parent], game_key)
+        if game_key == "fh5":
+            return self._fh5_import_result("Steam", count, result.cgroup_path, result.backup_path)
         return {
             "ok": True, "game": game_key, "candidates": 1, "exported": 1, "skipped": 0, "outputs": [],
             "message": (
-                f"{adapter.short_label} Steam test import written and verified: {encoding['layers']} layers. "
+                f"{adapter.short_label} Steam test import written and verified: {count} layers. "
                 f"Destination: {result.cgroup_path}. Safety backup: {result.backup_path}. "
                 "Existing saves were not replaced. Start Steam and check My Vinyl Groups in-game; "
                 "KFPS cannot confirm native game visibility or cloud synchronization."
             ),
         }
 
-    def _create_fh5_layer_group_install_work(self, json_path: Path, destination: Path | None = None) -> dict[str, Any]:
+    def _create_fh5_layer_group_install_work(
+        self, json_path: Path, destination: Path | FH5WgsTarget | None = None,
+    ) -> dict[str, Any]:
         from tools.cgroup.fh5_offline import (
-            build_fh5_vinyl_header, create_fh5_wgs_layer_group, inspect_fh5_wgs_target,
+            FH5WgsTarget, build_fh5_vinyl_header, create_fh5_wgs_layer_group, inspect_fh5_wgs_target,
         )
-        from tools.cgroup.vinyl_document import encode_vinyl_json
 
-        def ready():
-            if self._cancel_event.is_set():
-                raise concurrent.futures.CancelledError("FH5 import cancelled before publishing save files.")
-            if any(self._game_process_running(name) for name in get_adapter_or_default("fh5").process_names):
-                raise ValueError("Close FH5 completely and wait for Xbox cloud sync before WGS import.")
-
-        ready()
+        self._check_fh5_import()
         if destination is None:
-            raise ValueError("Select your FH5 Microsoft Store/Xbox container.N using FH5 WGS Import (Test). For Steam, choose the Steam destination.")
-        target = inspect_fh5_wgs_target(destination)
-        payload, encoding = encode_vinyl_json(json_path, "fh5")
-        _log_offline_encoding(self, encoding)
-        count = encoding["layers"]
-        header = build_fh5_vinyl_header(target, self._title_for_install_json(json_path), count)
-        thumbnail = self._render_save_thumb_bytes(json_path, "PNG")
-        if not thumbnail:
-            raise ValueError("A fresh FH5 vinyl thumbnail could not be rendered. No save files were changed.")
+            return self._fh5_import_work(json_path, "wgs")
+        target = destination if isinstance(destination, FH5WgsTarget) else inspect_fh5_wgs_target(destination)
+        payload, count, title, thumbnail = self._prepare_draft_artwork(json_path, "fh5")
+        header = build_fh5_vinyl_header(target, title, count)
         result = create_fh5_wgs_layer_group(
             target, payload=payload, header_data=header, thumbnail_data=thumbnail, expected_layers=count,
             backup_root=self.paths.runtime_root / "fh5-offline-import-backups",
-            check_ready=ready, cancel_event=self._cancel_event,
+            check_ready=self._check_fh5_import, cancel_event=self._cancel_event,
         )
+        return self._fh5_import_result("Xbox", count, result.folder_path, result.backup_path)
+
+    @staticmethod
+    def _fh5_import_result(store: str, count: int, destination: Path, backup: Path) -> dict[str, Any]:
         return {
             "ok": True, "game": "fh5", "candidates": 1, "exported": 1, "skipped": 0, "outputs": [],
+            "save_details": f"FH5 {store} destination: {destination}. Safety backup: {backup}.",
             "message": (
-                f"FH5 WGS test import written and verified: {count} layers for {target.header.creator}. "
-                f"Destination: {result.folder_path}. Safety backup: {result.backup_path}. "
-                "Existing vinyls were not replaced. Check the game library before relying on this test import; "
-                "KFPS cannot confirm game visibility or cloud synchronization."
+                f"New FH5 {store} vinyl saved and verified ({count} {'layer' if count == 1 else 'layers'}). "
+                "Reopen My Vinyl Groups to check. KFPS cannot confirm cloud sync. Backup path in log."
             ),
         }
 
@@ -1555,7 +1621,7 @@ class CGroupLibraryService(QObject):
     def _title_for_install_json(cls, json_path: Path) -> str:
         title = ""
         try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
+            data = json.loads(json_path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
                 metadata = data.get("metadata")
                 if isinstance(metadata, dict):
@@ -1702,7 +1768,7 @@ class CGroupLibraryService(QObject):
             pass
 
         try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
+            data = json.loads(json_path.read_text(encoding="utf-8-sig"))
             shapes = data.get("shapes") if isinstance(data, dict) else None
         except Exception:
             return False

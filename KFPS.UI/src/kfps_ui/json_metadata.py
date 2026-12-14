@@ -100,11 +100,23 @@ def json_mask_summary(path: str | Path, metadata: dict | None = None) -> tuple[i
     if metadata.get(_DERIVED_MASK_SUMMARY_KEY) and summary is not None:
         return summary
     try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, ValueError, TypeError):
         return summary if summary is not None else (0, False)
     count = payload_mask_count(payload)
     return count, count > 0
+
+
+def _shape_count(shapes: list) -> int:
+    # Older generator files prepend a transparent canvas, not an import layer.
+    if shapes and isinstance(shapes[0], dict):
+        first = shapes[0]
+        data, color = first.get("data"), first.get("color")
+        if (first.get("type") == 1 and isinstance(data, list) and len(data) == 4
+                and data[:2] == [0, 0] and isinstance(color, list) and len(color) == 4
+                and color[3] == 0 and not shape_uses_mask(first)):
+            return len(shapes) - 1
+    return len(shapes)
 
 
 def json_count(path: str | Path) -> int:
@@ -113,7 +125,7 @@ def json_count(path: str | Path) -> int:
     if match:
         return int(match.group(1))
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, ValueError, TypeError):
         return 0
     if isinstance(payload, list):
@@ -121,7 +133,7 @@ def json_count(path: str | Path) -> int:
     if isinstance(payload, dict):
         for key in ("shapes", "layers", "items"):
             if isinstance(payload.get(key), list):
-                return len(payload[key])
+                return _shape_count(payload[key]) if key == "shapes" else len(payload[key])
     return 0
 
 
@@ -140,7 +152,7 @@ def json_summary(path: str | Path) -> tuple[dict, int, str]:
         pass
     if layers is None:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(payload, list):
                 layers = len(payload)
                 _store_payload_mask_summary(metadata, payload)
@@ -152,7 +164,7 @@ def json_summary(path: str | Path) -> tuple[dict, int, str]:
                 if layers is None:
                     for key in ("shapes", "layers", "items"):
                         if isinstance(payload.get(key), list):
-                            layers = len(payload[key])
+                            layers = _shape_count(payload[key]) if key == "shapes" else len(payload[key])
                             break
         except (OSError, UnicodeError, ValueError, TypeError):
             pass

@@ -112,7 +112,7 @@ def inspect_steam_target(header_path: Path | str, game: str) -> SteamVinylTarget
         (cgroup, _read(cgroup, 64 * 1024**2)),
         (thumb, _read(thumb, 4 * 1024**2)),
     )
-    header = parse_vinyl_header(raw[0][1], game)
+    header = parse_vinyl_header(raw[0][1], game, steam_source=True)
     if header.creator_id != int(account.name):
         raise ValueError("The selected vinyl does not belong to this Steam save account")
     _png(raw[2][1])
@@ -178,14 +178,14 @@ def create_steam_layer_group(
 ) -> SteamImportResult:
     """Back up, stage, verify, then add three files without overwriting anything.
 
-    check_ready must reject a running game/Steam client. Cancellation is honored
+    check_ready applies the selected game's readiness policy. Cancellation is honored
     until publication begins. A power loss can leave partial new files; the
     backup transaction manifest identifies them. No multi-file atomicity is claimed.
     """
     if os.name != "nt":
         raise ValueError("Steam save writing is supported on Windows only")
     if not callable(check_ready):
-        raise TypeError("An explicit game/Steam-closed readiness check is required")
+        raise TypeError("An explicit readiness check is required")
     check_ready()
     if inspect_steam_target(target.header_path, target.game) != target:
         raise SteamSaveChangedError("The selected Steam destination changed")

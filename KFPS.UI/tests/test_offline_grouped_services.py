@@ -75,8 +75,10 @@ class GroupedOfflineServiceTests(unittest.TestCase):
         before, other_before = snapshot(slot), snapshot(other_slot)
         service = self.service()
         with patch("kfps_ui.cgroup_library_service.QMessageBox.question", return_value=QMessageBox.Yes), patch(
-            "kfps_ui.cgroup_library_service.QFileDialog.getOpenFileName", return_value=(str(descriptor), "")
-        ), patch.object(service, "_game_process_running", return_value=False), patch.object(
+            "kfps_ui.cgroup_library_service.QFileDialog.getOpenFileName", side_effect=AssertionError("No file picker")
+        ), patch("kfps_ui.cgroup_library_service.game_discovery.discover_package_roots", return_value=[slot.parent]), patch.object(
+            service, "_game_process_running", return_value=True
+        ), patch.object(
             service, "_default_save_roots", side_effect=AssertionError("Never choose another account")
         ):
             service.createLayerGroupFromSelectedJson(str(self.source), "fh5")
@@ -95,29 +97,25 @@ class GroupedOfflineServiceTests(unittest.TestCase):
         self.assertIn("cannot confirm", service.summary)
         self.assertIn("Test", service.offlineImportLabel("fh5"))
 
-    def test_fh5_declining_confirmation_or_picker_starts_no_worker(self):
+    def test_fh5_declining_confirmation_starts_no_worker(self):
         slot, _ = fh5_fixture(self.root)
         before = snapshot(slot)
         service = self.service()
-        for answer in (QMessageBox.No, QMessageBox.Yes):
-            with patch("kfps_ui.cgroup_library_service.QMessageBox.question", return_value=answer), patch(
-                "kfps_ui.cgroup_library_service.QFileDialog.getOpenFileName", return_value=("", "")
-            ) as picker:
-                service.createLayerGroupFromSelectedJson(str(self.source), "fh5")
-            self.assertEqual(answer == QMessageBox.Yes, picker.called)
-            self.assertIsNone(service._future)
-            self.assertFalse(service.running)
-            self.assertEqual(before, snapshot(slot))
+        with patch("kfps_ui.cgroup_library_service.QMessageBox.question", return_value=QMessageBox.No), patch(
+            "kfps_ui.cgroup_library_service.QFileDialog.getOpenFileName"
+        ) as picker:
+            service.createLayerGroupFromSelectedJson(str(self.source), "fh5")
+        picker.assert_not_called()
+        self.assertIsNone(service._future)
+        self.assertFalse(service.running)
+        self.assertEqual(before, snapshot(slot))
 
-    def test_fh5_unsupported_destination_running_game_and_failed_thumbnail_do_not_write(self):
+    def test_fh5_unsupported_destination_and_failed_thumbnail_do_not_write(self):
         slot, descriptor = fh5_fixture(self.root)
         before = snapshot(slot)
         service = self.service()
-        with patch.object(service, "_game_process_running", return_value=True):
-            with self.assertRaisesRegex(ValueError, "Close FH5"):
-                service._create_fh5_layer_group_install_work(self.source, descriptor)
-        with patch.object(service, "_game_process_running", return_value=False):
-            with self.assertRaisesRegex(ValueError, "Select your FH5"):
+        with patch("kfps_ui.cgroup_library_service.game_discovery.discover_package_roots", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "No FH5 Xbox"):
                 service._create_fh5_layer_group_install_work(self.source)
             with self.assertRaises(ValueError):
                 service._create_fh5_layer_group_install_work(self.source, self.source)
@@ -126,14 +124,17 @@ class GroupedOfflineServiceTests(unittest.TestCase):
                     service._create_fh5_layer_group_install_work(self.source, descriptor)
         self.assertEqual(before, snapshot(slot))
 
-    def test_fh5_game_starting_during_preparation_prevents_commit(self):
+    def test_fh5_cancellation_during_preparation_prevents_commit(self):
         slot, descriptor = fh5_fixture(self.root)
         before = snapshot(slot)
         service = self.service()
-        with patch.object(service, "_game_process_running", side_effect=[False, True]), patch.object(
-            service, "_render_save_thumb_bytes", return_value=fh5_png()
-        ):
-            with self.assertRaisesRegex(ValueError, "Close FH5"):
+        def thumbnail(*args):
+            service._cancel_event.set()
+            return fh5_png()
+
+        from concurrent.futures import CancelledError
+        with patch.object(service, "_render_save_thumb_bytes", side_effect=thumbnail):
+            with self.assertRaisesRegex(CancelledError, "cancelled"):
                 service._create_fh5_layer_group_install_work(self.source, descriptor)
         self.assertEqual(before, snapshot(slot))
 
