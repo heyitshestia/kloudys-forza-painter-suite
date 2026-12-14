@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 UI = Path(__file__).resolve().parents[1]
@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(UI / "bridges"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QProcess  # noqa: E402
 
 import transfer_bridge  # noqa: E402
 from game_adapters import (  # noqa: E402
@@ -108,6 +108,59 @@ class TransferServiceDetectionTests(unittest.TestCase):
             selectPath=lambda *_args: None,
         )
         return TransferService(paths, DummyLog(), jsons)
+
+    def test_invalid_layer_counts_never_start_detection_or_preflight(self):
+        with tempfile.TemporaryDirectory() as temp:
+            service = self.make_service(Path(temp))
+            self.addCleanup(service.close)
+            source = Path(temp) / "draw.json"
+            source.write_text("{}")
+            with patch("kfps_ui.transfer_service.detect_single_running_game") as detect:
+                for value in (0, -1, 3001, 15.5, True):
+                    service.exportJson(value)
+                    service.importJson(str(source), value, True)
+                    self.assertIn("1 to 3000", service.liveLog)
+                detect.assert_not_called()
+            self.assertFalse(service.running)
+
+    def test_only_exported_files_refresh_game_outputs_and_never_steal_selection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            service = self.make_service(Path(temp))
+            self.addCleanup(service.close)
+            service.jsons = Mock()
+            service.rememberOutputDraft({"layers": "715", "clearExtra": False})
+            service._buffer = b"KFPS_SELECTED_JSON:example.json"
+            service._finished(0, QProcess.NormalExit)
+            self.assertEqual(service.lastOutput, "example.json")
+            self.assertIn("Saved to Game exports: example.json", service.liveLog)
+            self.assertEqual(service.status, "Complete")
+            service._finished(1, QProcess.NormalExit)
+            self.assertEqual(service.status, "Failed (exit 1)")
+            service._finished(0, QProcess.CrashExit)
+            self.assertEqual(service.status, "Interrupted")
+            self.assertIn("stopped unexpectedly", service.liveLog)
+            self.assertEqual(service.outputDraft(), {"layers": "715", "clearExtra": False})
+            service.jsons.refreshGameOutputs.assert_called_once_with()
+            service.jsons.refresh.assert_not_called()
+            service.jsons.refreshRecent.assert_not_called()
+            service.jsons.selectPath.assert_not_called()
+
+    def test_start_failure_is_visible_and_retry_keeps_the_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            service = self.make_service(Path(temp))
+            self.addCleanup(service.close)
+            target = RunningGameProcess(ADAPTERS["fh5"], 314, "FH5.exe")
+            with patch("kfps_ui.transfer_service.detect_single_running_game", return_value=target), \
+                    patch.object(service._process, "start") as launch:
+                service.exportJson(715)
+                service._process_error(QProcess.FailedToStart)
+                self.assertIn("did not start", service.liveLog)
+                self.assertFalse(service.running)
+                service.exportJson(715)
+                self.assertEqual(launch.call_count, 2)
+                self.assertIn("layer count: 715", service.liveLog)
+                self.assertNotIn("did not start", service.liveLog)
+                service._finished(0, QProcess.NormalExit)
 
     def test_live_export_passes_the_auto_detected_game_and_pid(self):
         with tempfile.TemporaryDirectory() as temp:

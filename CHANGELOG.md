@@ -1,5 +1,11 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.14
+
+- Typed in 715 layers and came back to 3000? Outputs now remembers your layer count, game, store and transfer settings until you close KFPS.
+- If the layer count looks wrong, KFPS tells you before it tries to import or export. The log shows the count it used and where your export went.
+- Fixed search eating spaces while you type. Add JSON also won't hide the vinyl you just added behind an old search or folder anymore.
+
 ## 3.2.13
 
 - FH6 updated again? When you use Live game, KFPS now checks if someone's already calibrated your version. Steam and Xbox PC are kept separate.

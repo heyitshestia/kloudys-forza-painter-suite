@@ -57,6 +57,48 @@ class OutputsUsabilityTests(unittest.TestCase):
         index = next(i for i, row in enumerate(self.service.explorerModel.rows) if row["name"] == name)
         self.service.selectExplorerEntry(index, False, False)
 
+    def test_add_json_reveals_copy_after_filtered_folder_and_reindex(self):
+        service = self.service
+        source = self.roots[0] / "Beta.json"
+        service.setSource(2)
+        service.setSortMode("name-asc")
+        service.setSearchQuery("Alpha")
+        self.select("Alpha.json")
+        service.openExplorerFolder(str(self.roots[2] / "Review"))
+        service.setSearchQuery("Child")
+        service.setSource(0)
+        service.setSearchQuery("Beta")
+        service.desktop.chooseJson.return_value = str(source)
+        service.browseManual()
+        self.reindex()
+        service._load_source()
+        self.assertEqual(service.sourceIndex, 2)
+        self.assertEqual(Path(service.currentFolder), self.roots[2])
+        self.assertEqual(service.searchQuery, "")
+        self.assertEqual(service.sortMode, "name-asc")
+        self.assertEqual(Path(service.selectedPath), self.roots[2] / "Beta (2).json")
+        self.assertEqual(Path(service.selectedPath).read_bytes(), source.read_bytes())
+        self.assertEqual(service.explorerSelectionCount, 0)
+        service.openExplorerFolder(str(self.roots[2] / "Review"))
+        self.assertEqual(service.searchQuery, "Child")
+        service.setSource(0)
+        self.assertEqual(service.searchQuery, "Beta")
+
+    def test_add_json_preserves_matching_search_and_cancel_does_not_navigate(self):
+        service = self.service
+        service.setSource(2)
+        service.setSearchQuery("AlPhA")
+        service.setSource(0)
+        service.desktop.chooseJson.return_value = ""
+        service.browseManual()
+        self.assertEqual(service.sourceIndex, 0)
+        service.desktop.chooseJson.return_value = str(self.roots[0] / "Alpha.json")
+        service.browseManual()
+        self.reindex()
+        service._load_source()
+        self.assertEqual(service.searchQuery, "AlPhA")
+        self.assertEqual(Path(service.selectedPath).name, "Alpha (2).json")
+
     def test_each_category_and_folder_keeps_its_own_state(self):
         service = self.service
         service.setSearchQuery("Alpha")

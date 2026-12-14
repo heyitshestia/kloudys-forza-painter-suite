@@ -36,7 +36,7 @@ SCRIPT = textwrap.dedent(r'''
     spec = importlib.util.spec_from_file_location("outputs_test_app", Path.cwd() / "KFPS.UI/app.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QTimer, Qt
+    from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QProcess, QTimer, Qt
     from PySide6.QtGui import QKeyEvent
     from PySide6.QtQml import QQmlExpression, qmlContext
     from PySide6.QtQuick import QQuickItem
@@ -61,6 +61,12 @@ SCRIPT = textwrap.dedent(r'''
                 drawing.ellipse((10 + shape * 36, 32, 64 + shape * 36, 96),
                                 fill=["#ec4474", "#368fd6", "#42b688", "#efbc3a"][source])
             image.save(folder / (name + ".png"))
+    # Outputs navigation exercises Garage but must not discover real saves or
+    # touch the installed catalogue's lock outside this temporary profile.
+    import kfps_ui.garage_service as garage
+    garage.discover_accounts = lambda *a, **kw: []
+    garage.catalogue_signature = lambda *a: "offline"
+    garage.load_catalogue = lambda *a: {"cars": []}
     supporter = module.SupporterService
     module.SupporterService = lambda root: supporter(root, endpoint="")
     execute = module.exec_qml_application
@@ -364,6 +370,48 @@ SCRIPT = textwrap.dedent(r'''
                     assert find("TransferDestination").property("text") != offline
                     assert not find("OfflineLibraryControls").isVisible()
                     assert find("LiveImport").isVisible() and find("LiveExport").isVisible()
+                    from game_adapters import ADAPTERS, RunningGameProcess
+                    transfer = context.contextProperty("transferService")
+                    count = find("KfpsTextField:Layer count")
+                    assert count.property("text") == "3000"
+                    for bad in ("", "0", "715x", "715.5", "3001"):
+                        count.setProperty("text", bad)
+                        assert not find("LiveExport").isEnabled(), bad
+                        assert not find("LiveImport").isEnabled(), bad
+                    count.forceActiveFocus()
+                    js(count, "selectAll()")
+                    for digit in "715":
+                        for kind in (QEvent.KeyPress, QEvent.KeyRelease):
+                            QCoreApplication.sendEvent(window, QKeyEvent(kind, ord(digit), Qt.NoModifier, digit))
+                    js(find("KfpsCheckBox:Clear Extra Template Layers"), "click()")
+                    target = RunningGameProcess(ADAPTERS["fh5"], 1234, "FH5.exe")
+                    with patch("kfps_ui.transfer_service.detect_single_running_game", return_value=target), \
+                            patch.object(transfer._process, "start") as launch:
+                        for button in ("LiveExport", "LiveImport"):
+                            js(find(button), "click()")
+                            assert launch.call_count == 1, transfer.liveLog
+                            args = launch.call_args.args[1]
+                            assert args[args.index("--layer-count") + 1] == "715"
+                            assert "--clear-unused" not in args
+                            assert not count.isEnabled()
+                            transfer._finished(0, QProcess.NormalExit)
+                            assert count.isEnabled() and count.property("text") == "715"
+                            launch.reset_mock()
+                    if theme == "Night Blossom":
+                        js(find("TransferModeSaves"), "click()")
+                        js(game, 'currentIndex = find("FH5"); activated(currentIndex)')
+                        js(find("OfflineLibraryStore"), "currentIndex = 1; activated(currentIndex)")
+                        js(find("TransferModeLive"), "click()")
+                        loader = js(find("CachedPageHost"), "currentLoader")
+                        js(loader, "{var old=source; asynchronous=false; source=''; source=old;}")
+                        assert find("KfpsTextField:Layer count").property("text") == "715"
+                        assert not find("KfpsCheckBox:Clear Extra Template Layers").property("checked")
+                        assert find("LiveExport").isVisible()
+                        assert find("OutputsPage").property("showTransferSetup")
+                        game = find("OfflineLibraryGame")
+                        assert game.property("currentText") == "FH5"
+                        assert find("OfflineLibraryStore").property("currentIndex") == 1
+                        game.setProperty("currentIndex", previous)
                     js(find("TransferModeSaves"), "clicked()")
                     assert find("TransferDestination").property("text") == offline
                     assert find("OfflineLibraryControls").isVisible()
@@ -374,6 +422,15 @@ SCRIPT = textwrap.dedent(r'''
                         assert not find("OutputAction:" + action).property("enabled"), action
                     assert find("OutputActionExplanation").property("text")
                     checked.append("toolbar-context-preview-actions-busy-stale-target-no-game-writes")
+                    service.setSearchQuery("QA")
+                    search = find("OutputSearch")
+                    search.forceActiveFocus()
+                    js(search, "cursorPosition = length")
+                    for digit in " 1":
+                        for kind in (QEvent.KeyPress, QEvent.KeyRelease):
+                            QCoreApplication.sendEvent(window, QKeyEvent(kind, ord(digit), Qt.NoModifier, digit))
+                        service.changed.emit()
+                    assert search.property("text") == service.searchQuery == "QA 1"
                     assert window.grabWindow().save(str(profile / "outputs-actions.png"))
                     timer.stop()
                     app.quit()
@@ -425,7 +482,8 @@ class OutputCategoryTabsTests(unittest.TestCase):
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 evidence = os.environ.get("KFPS_OUTPUT_TABS_EVIDENCE", "")
                 if evidence:
-                    target = Path(evidence) / (theme.replace(" ", "-") + "-" + scale)
+                    case = "community" if os.environ.get("KFPS_OUTPUTS_SINGLE_CASE") else "outputs"
+                    target = Path(evidence) / case / (theme.replace(" ", "-") + "-" + scale)
                     target.mkdir(parents=True, exist_ok=True)
                     for name in ("outputs.png", "outputs-actions.png", "liveries.png", "result.json"):
                         if (profile / name).is_file():

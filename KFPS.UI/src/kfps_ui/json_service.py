@@ -2999,11 +2999,13 @@ class JsonService(QObject):
 
     @Slot()
     def browseManual(self):
-        src=self.desktop.chooseJson()
-        if not src:return
+        src = self.desktop.chooseJson()
+        if not src:
+            return
         try:
-            root=self.paths.exported_root; root.mkdir(parents=True,exist_ok=True); source=Path(src)
-            payload = None
+            root = self.paths.exported_root
+            root.mkdir(parents=True, exist_ok=True)
+            source = Path(src)
             try:
                 payload = json.loads(source.read_text(encoding="utf-8-sig"))
             except Exception:
@@ -3012,13 +3014,24 @@ class JsonService(QObject):
                 converted, count, skipped = self._convert_fd6_payload(payload, source)
                 target = self._unique_json_target(root, f"{source.stem}.fd6-converted.json")
                 target.write_text(json.dumps(converted, indent=2) + "\n", encoding="utf-8")
-                self.setSource(2); self.refresh(); self.selectPath(str(target))
                 suffix = f"; skipped {skipped}" if skipped else ""
                 self.log.append(f"Converted FD6 JSON to KFPS Exported: {target} ({count} shapes{suffix})")
             else:
-                target=self._unique_json_target(root, source.name)
-                shutil.copy2(source,target); self.setSource(2); self.refresh(); self.selectPath(str(target)); self.log.append(f"Copied manual JSON to Exported: {target}")
-        except Exception as exc:self.log.append(f"Manual JSON copy failed: {exc}","error")
+                target = self._unique_json_target(root, source.name)
+                shutil.copy2(source, target)
+                self.log.append(f"Copied manual JSON to Exported: {target}")
+
+            # An explicit Add JSON should reveal the file even if Game exports
+            # was last left inside a subfolder or filtered to other vinyls.
+            self.openExplorerFolder(str(root))
+            row = {"name": target.name, "displayName": self._display_name_for_json(target)}
+            if self._search_query and not self._row_matches_search(row, self._search_query.casefold()):
+                self.clearSearch()
+            self._clear_explorer_selection(emit=False)
+            self.refresh()
+            self.selectPath(str(target))
+        except Exception as exc:
+            self.log.append(f"Manual JSON copy failed: {exc}", "error")
 
     @Slot()
     def refreshRecent(self):

@@ -102,6 +102,7 @@ class TransferService(QObject):
         self._gate_timer.setSingleShot(True)
         self._gate_timer.timeout.connect(self._tick_gate)
         self._status = "Ready"
+        self._output_draft = {}
         self._last_output = ""
         self._buffer = b""
         self._live_log_lines: list[str] = []
@@ -179,6 +180,15 @@ class TransferService(QObject):
     def liveLog(self):
         return self._live_log
 
+    # The Outputs page can be unloaded. Keep its controls for this session only.
+    @Slot(result="QVariantMap")
+    def outputDraft(self):
+        return dict(self._output_draft)
+
+    @Slot("QVariantMap")
+    def rememberOutputDraft(self, draft):
+        self._output_draft = dict(draft)
+
     @Slot(str, int, bool)
     def importJson(self, path, layers, clear_unused):
         if self._closed or self.running or self._calibration_only:
@@ -186,7 +196,7 @@ class TransferService(QObject):
         if not path or not Path(path).is_file():
             self.log.append("Select a JSON before importing.", "warning")
             return
-        target = self._detect_live_target()
+        target = self._live_target_for_count(layers)
         if target is None:
             return
         adapter = target.adapter
@@ -212,7 +222,7 @@ class TransferService(QObject):
     def exportJson(self, layers):
         if self._closed or self.running or self._calibration_only:
             return
-        target = self._detect_live_target()
+        target = self._live_target_for_count(layers)
         if target is None:
             return
         adapter = target.adapter
@@ -649,18 +659,21 @@ class TransferService(QObject):
             self._trace("request", "declined")
             self._end_gate("Calibration declined", "No calibration started. You can still import or export using Game saves.")
 
-    def _detect_live_target(self):
+    def _live_target_for_count(self, layers):
         self._gate_detail = ""
-        try:
-            return detect_single_running_game()
-        except LiveGameDetectionError as exc:
-            message = str(exc)
-            self._status = "Live transfer blocked"
-            self._live_log_lines = []
-            self._pending_live_lines = []
-            self._set_live_log([message])
-            self.log.append(message, "warning")
-            return None
+        if type(layers) is not int or not 1 <= layers <= 3000:
+            message = "Enter a layer count from 1 to 3000."
+        else:
+            try:
+                return detect_single_running_game()
+            except LiveGameDetectionError as exc:
+                message = str(exc)
+        self._status = "Live transfer blocked"
+        self._live_log_lines = []
+        self._pending_live_lines = []
+        self._set_live_log([message])
+        self.log.append(message, "warning")
+        return None
 
     def _start(self, args, status, *, pin=None):
         if self._closed or self._calibration_only:
@@ -680,9 +693,10 @@ class TransferService(QObject):
         self._buffer = b""
         self._live_log_lines = []
         self._pending_live_lines = []
-        self._set_live_log([status + "..."])
-        self.changed.emit()
-        self.log.append(status + "...")
+        count = args[args.index("--layer-count") + 1]
+        message = f"{status} (layer count: {count})..."
+        self._set_live_log([message])
+        self.log.append(message)
         if self._full_log_path:
             self.log.append(f"Full import/export log: {self._full_log_path}")
 
@@ -730,8 +744,8 @@ class TransferService(QObject):
         if not self._closed:
             self._startup_timer.stop()
 
-    def _process_error(self, _error):
-        if self._closed or not self._running or self._process.state() != QProcess.NotRunning:
+    def _process_error(self, error):
+        if self._closed or not self._running or error != QProcess.FailedToStart:
             return
         self._fail_start("Import/export process did not start.")
 
@@ -748,7 +762,7 @@ class TransferService(QObject):
         self._status = "Failed to start"
         self._close_full_transfer_log()
         self._live_timer.stop()
-        self.changed.emit()
+        self._set_live_log([message])
         self.log.append(message, "error")
 
     def _open_full_transfer_log(self):
@@ -837,7 +851,7 @@ class TransferService(QObject):
             selected = line.split(":", 1)[1].strip()
             self._last_output = selected
             self.jsons.refreshGameOutputs()
-            self._queue_live_log([f"Selected exported JSON: {Path(selected).name}"])
+            self._queue_live_log([f"Saved to Game exports: {Path(selected).name}"])
             return
         if self._stream_live_transfer_line(line):
             self.log.append(line, update_status=False)
@@ -864,23 +878,27 @@ class TransferService(QObject):
                 if line.strip():
                     self._handle_line(line.rstrip("\r"))
             self._buffer = b""
-        self._trace("transfer", "complete" if code == 0 and _status == QProcess.NormalExit else "failed")
+        success = code == 0 and _status == QProcess.NormalExit
+        self._trace("transfer", "complete" if success else "failed")
         if self._community_job:
             self._community_job = False
             try:
-                self._approval.finish_candidate(code == 0 and _status == QProcess.NormalExit)
+                self._approval.finish_candidate(success)
             except OSError:
                 self.log.append("Could not update the local calibration cache.", "warning")
-        final_line = "Transfer finished." if code == 0 else f"Transfer failed with exit code {code}."
+        if _status == QProcess.CrashExit:
+            status, final_line = "Interrupted", "Transfer stopped unexpectedly."
+        elif success:
+            status, final_line = "Complete", "Transfer finished."
+        else:
+            status, final_line = f"Failed (exit {code})", f"Transfer failed with exit code {code}."
         self._queue_live_log([final_line])
         self._flush_live_log()
         self._close_full_transfer_log()
         self._running = False
-        self._status = "Complete" if code == 0 else f"Failed (exit {code})"
+        self._status = status
         self.changed.emit()
-        self.jsons.refresh()
-        self.jsons.refreshRecent()
-        self.log.append(final_line, "info" if code == 0 else "error")
+        self.log.append(final_line, "info" if success else "error")
 
     @Slot()
     def forceStop(self):

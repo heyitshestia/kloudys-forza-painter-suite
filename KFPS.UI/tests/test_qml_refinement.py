@@ -207,7 +207,8 @@ class QmlRefinementTests(unittest.TestCase):
         self.assertIn("transferService.importJson(jsonService.selectedPath", outputs)
         self.assertNotIn("transferService.importJson(offlineGame.currentText", outputs)
         self.assertNotIn("game.currentText", outputs)
-        self.assertIn("transferService.exportJson(parseInt(layerCount.text)", outputs)
+        self.assertIn("transferService.exportJson(root.transferLayers)", outputs)
+        self.assertNotIn("parseInt(layerCount.text)", outputs)
 
     def test_frameless_window_uses_native_resize_zones(self):
         main = self.read("Main.qml")

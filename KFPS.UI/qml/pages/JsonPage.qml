@@ -18,6 +18,9 @@ Item {
     property bool compactHeight: Theme.logical(height) < 720
     property bool showTransferSetup: false
     property bool liveTransfer: false
+    property bool transferReady: false
+    readonly property int transferLayers: /^[0-9]{1,4}$/.test(layerCount.text.trim()) ? Number(layerCount.text.trim()) : 0
+    readonly property bool validLayers: transferLayers >= 1 && transferLayers <= 3000
     readonly property bool preflight: liveTransfer && !!transferService.preflightState
     readonly property bool transferBusy: transferService.running || cgroupLibraryService.running
     readonly property bool singleVinyl: jsonService.selectedPath.length > 0 && jsonService.explorerSelectionCount <= 1
@@ -44,7 +47,20 @@ Item {
         if (liveTransfer) layerCount.forceActiveFocus()
         else offlineGame.forceActiveFocus()
     }
-    onLiveTransferChanged: importSetupScroll.contentItem.contentY = 0
+    function rememberTransfer() {
+        if (!transferReady) return
+        transferService.rememberOutputDraft({
+            layers: layerCount.text, clearExtra: clearUnused.checked,
+            game: offlineGame.currentText, store: offlineStore.currentIndex,
+            live: liveTransfer, setup: showTransferSetup
+        })
+    }
+
+    onLiveTransferChanged: {
+        importSetupScroll.contentItem.contentY = 0
+        rememberTransfer()
+    }
+    onShowTransferSetupChanged: rememberTransfer()
     property int fm8CreatorConfirmStep: 1
     property string fm8PendingCreator: ""
     property string fm8PendingCreatorDisplay: ""
@@ -62,7 +78,18 @@ Item {
     property string artworkContextNavigation: ""
     property var artworkContextState: ({})
     property bool outputStudioStatusVisible: false
-    Component.onCompleted: jsonService.setNavigationConsumer("outputs")
+    Component.onCompleted: {
+        jsonService.setNavigationConsumer("outputs")
+        const draft = transferService.outputDraft()
+        layerCount.text = draft.layers ?? "3000"
+        clearUnused.checked = draft.clearExtra ?? true
+        const gameIndex = offlineGame.find(draft.game ?? "")
+        if (gameIndex >= 0) offlineGame.currentIndex = gameIndex
+        offlineStore.currentIndex = draft.store === 1 ? 1 : 0
+        liveTransfer = !!draft.live || !!transferService.preflightState
+        showTransferSetup = !!draft.setup || !!transferService.preflightState
+        transferReady = true
+    }
     onVisibleChanged: {
         if (visible)
             jsonService.setNavigationConsumer("outputs")
@@ -394,13 +421,18 @@ Item {
                             spacing: Theme.px(3)
 
                             visible: root.liveTransfer
-                            Label { text: "Template layers" }
+                            Label {
+                                Layout.fillWidth: true
+                                text: root.validLayers ? "Template layers" : "Enter a layer count from 1 to 3000"
+                                color: root.validLayers ? Theme.text : Theme.warning
+                                wrapMode: Text.Wrap
+                            }
                             KfpsTextField {
                                 id: layerCount
                                 enabled: !transferService.running
                                 Layout.fillWidth: true
                                 dense: root.compactHeight
-                                text: "3000"
+                                onTextEdited: root.rememberTransfer()
                                 placeholderText: "Layer count"
                                 inputMethodHints: Qt.ImhDigitsOnly
                                 toolTipText: "Online import: use the open template's exact layer count (3000 for the standard template), not the JSON shape count. Online export: enter the actual shape-layer count of the open artwork, not its group count."
@@ -433,6 +465,7 @@ Item {
                                         Layout.fillWidth: true
                                         dense: root.compactHeight
                                         model: cgroupLibraryService.gameTargets
+                                        onActivated: root.rememberTransfer()
                                         toolTipText: "Choose the game whose local saves you want to scan. FH3 supports export to KFPS only."
                                     }
                                 }
@@ -451,6 +484,7 @@ Item {
                                         Layout.fillWidth: true
                                         dense: root.compactHeight
                                         model: ["Microsoft Store / Xbox", "Steam (Test)"]
+                                        onActivated: root.rememberTransfer()
                                         toolTipText: "Choose the save format for importing. Scanning still checks both stores."
                                     }
                                 }
@@ -552,7 +586,7 @@ Item {
                             enabled: !transferService.running
                             Layout.fillWidth: true
                             text: "Clear Extra Template Layers"
-                            checked: true
+                            onToggled: root.rememberTransfer()
                             dense: true
                             toolTipText: "After online import, hide placeholder layers that were not replaced by JSON shapes. Leave this on for normal use."
                         }
@@ -781,8 +815,8 @@ Item {
                     toolTipText: jsonService.selectedIsGameLibraryItem
                                  ? "Library items already came from game save files and cannot be imported through live memory from this view."
                                  : "Auto-detect the running supported game and replace the open template layers with the selected JSON."
-                    enabled: !root.transferBusy && root.singleVinyl && !jsonService.selectedIsGameLibraryItem
-                    onClicked: transferService.importJson(jsonService.selectedPath, parseInt(layerCount.text) || 0, clearUnused.checked)
+                    enabled: !root.transferBusy && root.validLayers && root.singleVinyl && !jsonService.selectedIsGameLibraryItem
+                    onClicked: transferService.importJson(jsonService.selectedPath, root.transferLayers, clearUnused.checked)
                 }
 
                 GhostButton {
@@ -794,8 +828,8 @@ Item {
                     iconName: "transfer"
                     dense: root.compactHeight
                     toolTipText: "Auto-detect the running supported game, read its open vinyl group, and save it as a KFPS JSON."
-                    enabled: !root.transferBusy
-                    onClicked: transferService.exportJson(parseInt(layerCount.text) || 0)
+                    enabled: !root.transferBusy && root.validLayers
+                    onClicked: transferService.exportJson(root.transferLayers)
                 }
             }
         }
@@ -1169,7 +1203,8 @@ Item {
                                     Connections {
                                         target: jsonService
                                         function onChanged() {
-                                            if (outputSearch.text !== jsonService.searchQuery)
+                                            if (outputSearch.text !== jsonService.searchQuery
+                                                    && !(outputSearch.activeFocus && outputSearch.text.trim() === jsonService.searchQuery))
                                                 outputSearch.text = jsonService.searchQuery
                                         }
                                     }
