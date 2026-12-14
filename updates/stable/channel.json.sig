@@ -2,5 +2,5 @@
   "schema": "kfps.detached-signature.v1",
   "algorithm": "ed25519",
   "key_id": "a1ded23c6c64b25b",
-  "signature": "NboFAmfLDFu19yrVT9p1IaN1L296gptx2SNy72SstMDZax+VTq8A03oTfZQczD3fdVN+t/4RwfMG8eY/PQb4CQ=="
+  "signature": "4cwrwfc/b0PiV4Ryrdg8HyRQmGSv5oNlzdbff9lcJqN4QhuDTz62tEFS+YaAxUiAqwi8dYa7/XRFcoD0i+0IAA=="
 }
