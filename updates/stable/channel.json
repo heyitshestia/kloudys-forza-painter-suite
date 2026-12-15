@@ -1,19 +1,19 @@
 {
   "schema": "kfps.update-channel.v1",
   "channel": "stable",
-  "sequence": 89,
-  "published_utc": "2026-12-14T22:23:22Z",
+  "sequence": 90,
+  "published_utc": "2026-12-15T07:04:31Z",
   "minimum_bootstrap": "1.0.5",
   "updater": {
     "version": "1.0.5",
-    "url": "https://github.com/heyitshestia/kloudys-forza-painter-suite/releases/download/kfps-update-data-v3.2.14-s89/KFPS-Updater-1.0.5.exe",
+    "url": "https://github.com/heyitshestia/kloudys-forza-painter-suite/releases/download/kfps-update-data-v3.2.15-s90/KFPS-Updater-1.0.5.exe",
     "sha256": "4c484d291086285a39108fd962ea84fedf487d7d39cb7ee9e0c5f956162bf06c",
     "size": 7323136
   },
   "manifest": {
-    "url": "https://github.com/heyitshestia/kloudys-forza-painter-suite/releases/download/kfps-update-data-v3.2.14-s89/kfps-update-3.2.14.json",
-    "sha256": "f0ca91300e94fbe6de5c0cdb2567dcab940e1115e2b698977f04e236cf9d059c",
+    "url": "https://github.com/heyitshestia/kloudys-forza-painter-suite/releases/download/kfps-update-data-v3.2.15-s90/kfps-update-3.2.15.json",
+    "sha256": "105ea111220e26155565a87b24cdfacdc873491a083b36abbd6cbf2047df1c61",
     "size": 2697588,
-    "signature_url": "https://github.com/heyitshestia/kloudys-forza-painter-suite/releases/download/kfps-update-data-v3.2.14-s89/kfps-update-3.2.14.json.sig"
+    "signature_url": "https://github.com/heyitshestia/kloudys-forza-painter-suite/releases/download/kfps-update-data-v3.2.15-s90/kfps-update-3.2.15.json.sig"
   }
 }
