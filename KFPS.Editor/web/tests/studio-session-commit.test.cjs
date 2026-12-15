@@ -20,7 +20,7 @@ function fixture({holdPreparation=false}={}){
   const context=vm.createContext({URL,Map,Set,JSON,Number,setTimeout,clearTimeout,
     config:{vehicle:carA,car_switch:true},sessionRestore:null,sessionLoading:false,
     sourceDocumentId:'document-1',commandRevision:0,numericEdited:new Set(),transform:null,drag:null,
-    disposed:false,busy:false,saveWorking:false,carJob:null,carWorking:false,carCommitting:false,
+    disposed:false,busy:false,saveWorking:false,carJob:null,carReading:null,carWorking:false,carCommitting:false,
     carCancelRequested:false,navigationAuthorized:false,carCatalogue:[],carCurrent:null,carPicked:null,
     projectStorage:{entry:()=>null},recovery:null,
     window:{__liveryLab:{ready:true},location:Object.assign(new URL(origin+'/'+ 'a'.repeat(43)+'/'),{assign:url=>navigation.push(url)})},

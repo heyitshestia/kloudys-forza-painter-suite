@@ -50,8 +50,37 @@ class GarageCatalogueServiceTests(unittest.TestCase):
         self.assertEqual(s.cars.rows[s.selectedVisibleIndex()]["title"], "Zeta Coupe II")
         s.setSearch("Beta")
         self.assertEqual(s.selectedVisibleIndex(), -1)
+        self.assertEqual(s.selectedId, "")
+        self.assertEqual(s.details["title"], "Select a car")
+        s.openStudio()
+        s.openPreview()
+        self.assertFalse(s.busy)
         s.setSearch("")
         self.assertEqual(s.selectedVisibleIndex(), 2)
+        self.assertEqual(s.selectedId, "catalogue:123")
+
+    def test_search_terms_copies_and_replacement_selection(self):
+        s = self.service
+        s.scanSource(str(self.source))
+        self.wait_scan()
+        self.catalogue()
+        s.select("1")
+        s.setSearch("  saloon   BETA  ")
+        self.assertEqual([r["instanceId"] for r in s.cars.rows], ["3"])
+        self.assertFalse(s.details["owned"])
+        s.select("3")
+        s.setSearch("")
+        self.assertEqual(s.selectedId, "3")
+        s.setSearch("ZET_Coupe Copy 2")
+        self.assertEqual([r["instanceId"] for r in s.cars.rows], ["2"])
+        s.setSearch("Car 2")
+        self.assertFalse(s.cars.rows)
+        s.setSearch("")
+        self.assertEqual(s.selectedId, "3")
+        s.setFilter("duplicates")
+        self.assertFalse(s.selectedId)
+        s.setFilter("all")
+        self.assertEqual(s.selectedId, "3")
 
     def test_manufacturer_order_ignores_year_prefix_and_keeps_priority_sorts(self):
         s = self.service

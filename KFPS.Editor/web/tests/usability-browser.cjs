@@ -82,7 +82,9 @@ const server=http.createServer(async(req,res)=>{
 });
 (async()=>{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin='http://127.0.0.1:'+server.address().port;
-  const browser=await chromium.launch({channel:'chrome',headless:true,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+  const executablePath=process.env.KFPS_TEST_CHROMIUM;
+  const browser=await chromium.launch({...(executablePath?{executablePath}:{channel:'chrome'}),headless:true,
+    args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']}).catch(error=>{server.close();throw error;});
   const context=await browser.newContext({viewport:{width:1440,height:900},acceptDownloads:true});const errors=[];
   context.on('page',page=>page.on('pageerror',e=>errors.push(e.message)));
   const command=async(page,id)=>page.evaluate(id=>{const list=window.kfpsWorkspaceCommands.list();return window.kfpsWorkspaceCommands.execute(id,list.token);},id);
@@ -131,7 +133,9 @@ const server=http.createServer(async(req,res)=>{
     assert.equal(await studio.evaluate(()=>kfpsWorkspaceSession.snapshot().reference.dirty),true);
     await studio.waitForFunction(()=>!document.getElementById('saveProject').disabled);
     assert.equal((await command(studio,'saveProject')).ok,true);await studio.locator('#layoutProjectName').fill('Studio test');
-    assert.match(await studio.locator('#saveLayoutProject .storage-path').textContent(),/TOY_GR86_22.*3761/);assert.equal(await studio.evaluate(()=>kfpsWorkspaceCommands.activity().running),true);
+    const destination=await studio.locator('#saveLayoutProject .storage-path').textContent();
+    assert.ok(destination.includes(`${config.vehicle.model_code} / ${config.vehicle.car_id}:`),destination);
+    assert.equal(await studio.evaluate(()=>kfpsWorkspaceCommands.activity().running),true);
     await studio.screenshot({path:path.join(run,'studio-save-project.png')});await studio.locator('[data-storage="save"]').click();
     await studio.waitForFunction(()=>!document.getElementById('saveLayoutProject').open);
     assert.equal(studioSaved.format,'kfps-livery-layout-v1');assert.equal(studioSaved.placements[0].section,'Left');
@@ -198,6 +202,47 @@ const server=http.createServer(async(req,res)=>{
     await studio.evaluate(()=>KfpsStudioTheme.apply({id:'pastel',base:'pastel'}));await studio.locator('#workspaceSearch').click();await studio.screenshot({path:path.join(run,'studio-search-light.png')});
     await editor.close();await studio.close();
     const carRestore=await context.newPage();await carRestore.goto(origin+'/studio/');await carRestore.waitForFunction(()=>window.kfpsWorkspaceSession?.snapshot().ready);
+    // Typing during discovery must stay in the picker, not activate tools behind it.
+    const original=await carRestore.evaluate(()=>__liveryLab.getProject());
+    const search=carRestore.locator('#carSearch'),picker=carRestore.locator('#carPicker');
+    const chosen=carRestore.locator('#carResults button[aria-pressed=true]');
+    let releaseRead;
+    const pendingRead=new Promise(resolve=>{releaseRead=resolve;});
+    await carRestore.route('**/api/cars',async route=>{
+      await pendingRead;
+      await route.fulfill({json:{enabled:true,current:null,cars:[]}});
+    },{times:1});
+    const request=carRestore.waitForRequest('**/api/cars');
+    await carRestore.click('#chooseCar');await request;
+    await carRestore.keyboard.type('s');
+    assert.equal(await search.inputValue(),'s');
+    assert.equal(await carRestore.locator('#modeOrbit').getAttribute('aria-pressed'),'true');
+    await carRestore.click('#cancelCarSwitch');
+    await picker.waitFor({state:'hidden'});
+    await carRestore.click('#chooseCar');
+    await carRestore.waitForFunction(()=>document.querySelectorAll('#carResults button').length===2);
+    const lateRead=carRestore.waitForResponse('**/api/cars');
+    releaseRead();await lateRead;
+    const start=await search.boundingBox();
+    await carRestore.keyboard.type('3762   OTHER');
+    assert.equal(await carRestore.locator('#carResultCount').textContent(),'1 car');
+    assert.equal((await search.boundingBox()).y,start.y);
+    await carRestore.keyboard.press('Enter');
+    assert.equal(await chosen.getAttribute('data-car'),'2'.repeat(32));
+    assert.equal(await carRestore.locator('#switchCar').isEnabled(),true);
+    await carRestore.keyboard.press('Control+f');
+    await carRestore.keyboard.type('missing');
+    assert.equal(await chosen.count(),0);
+    assert.equal(await carRestore.locator('#switchCar').isEnabled(),false);
+    await carRestore.keyboard.press('Escape');
+    await carRestore.keyboard.press('ArrowDown');
+    assert.equal(await chosen.getAttribute('data-car'),'2'.repeat(32));
+    await carRestore.keyboard.press('ArrowUp');
+    assert.ok(await search.evaluate(el=>el===document.activeElement));
+    await carRestore.keyboard.press('Escape');
+    await picker.waitFor({state:'hidden'});
+    assert.deepEqual(await carRestore.evaluate(()=>__liveryLab.getProject()),original);
+    assert.equal(calls.filter(c=>c.path.endsWith('/car-switch')).length,0);
     const otherRef={...session.reference,car:otherCar};
     holdCarPreparation=true;
     await carRestore.evaluate(ref=>{void kfpsWorkspaceSession.restore(ref,'cancel-car');},otherRef);
@@ -238,7 +283,7 @@ const server=http.createServer(async(req,res)=>{
     assert.equal(await carRestore.evaluate(()=>__liveryLab.getProject().placements.length),0);
     assert.equal(missing.length,0);
     assert.deepEqual(errors,[]);
-    fs.writeFileSync(path.join(run,'browser-result.json'),JSON.stringify({browser:await browser.version(),mode:'real pages / fixture APIs / real prepared car assets',checks:['Editor toolbar handoff','custom binding label','export retains dirty state and groups','editable project receipt save','save cancellation / activity flags','edit queue busy guard','stale document rejection','search dispatch / modal block','Studio managed save / reopen','session exact project without picker','session duplicate request suppression','session missing car/project','session explicit cancellation','session trusted input cancellation','session dirty-live refusal / Recovery offer without apply','Qt JSON string snapshot','source and section export preserve dirty','section export / failure','experimental confirmation cancellation','wide/narrow popup','dark/light themes','IME rejection','opening popup preserves token'],errors,missing,calls},null,2));
+    fs.writeFileSync(path.join(run,'browser-result.json'),JSON.stringify({browser:await browser.version(),mode:'real pages / fixture APIs / real prepared car assets',checks:['Editor toolbar handoff','custom binding label','export retains dirty state and groups','editable project receipt save','save cancellation / activity flags','edit queue busy guard','stale document rejection','search dispatch / modal block','Studio managed save / reopen','car search typing / stale catalogue / keyboard selection / cancellation','session exact project without picker','session duplicate request suppression','session missing car/project','session explicit cancellation','session trusted input cancellation','session dirty-live refusal / Recovery offer without apply','Qt JSON string snapshot','source and section export preserve dirty','section export / failure','experimental confirmation cancellation','wide/narrow popup','dark/light themes','IME rejection','opening popup preserves token'],errors,missing,calls},null,2));
     fs.writeFileSync(path.join(run,'commit-race-browser.json'),JSON.stringify({browser:await browser.version(),preparationCancellation:'accepted without commit',commitCancellation:'refused while reply delayed; pending retained',trustedInputDuringCommit:'pending retained',committedNavigation:'validated token page ready; exact project reopened',commitActivity,pageErrors:errors,missingAssets:missing},null,2));
     console.log('Headless Editor and Studio usability routes passed.');
   }catch(error){fs.writeFileSync(path.join(run,'browser-failure.json'),JSON.stringify({error:String(error),errors,missing,calls},null,2));throw error;}

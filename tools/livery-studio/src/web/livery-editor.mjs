@@ -218,7 +218,7 @@ let packageTemplateId=null;
 let pendingArtworkExport=null, exportNoticeRevision=0;
 let commandRevision=0;
 let snapGuide=null;
-let carCatalogue=[],carCurrent=null,carPicked=null,carJob=null,carWorking=false,carCommitting=false,carCancelRequested=false,navigationAuthorized=false;
+let carCatalogue=[],carReading=null,carCurrent=null,carPicked=null,carJob=null,carWorking=false,carCommitting=false,carCancelRequested=false,navigationAuthorized=false;
 function interactionBusy() { return busy || saveWorking || sessionLoading || sessionRestore?.state==='pending' || !!drag || !!transform || externalPicker!==null || projectStorage?.isOpen()===true || studioTour?.isOpen()===true; }
 function canPreview() { return !previewError&&isSceneReady(); }
 function editBlocked() { return interactionBusy()||!canPreview(); }
@@ -1264,14 +1264,45 @@ function refreshCars() {
   $('cancelCarSwitch').disabled=carCommitting||carWorking&&carCancelRequested;
   $('cancelCarSwitch').textContent=t(carWorking||carJob?'Cancel preparation':'Close');
   $('carCurrent').textContent=t`Current car: ${config.vehicle.model_code} / ${config.vehicle.car_id}`;
+  let tabStop=carPicked;
   for(const button of $('carResults').children)if(button.tagName==='BUTTON'){
-    button.disabled=carWorking||!!carJob||button.dataset.car===carCurrent;
-    button.setAttribute('aria-pressed',String(button.dataset.car===carPicked));
+    const disabled=carWorking||!!carJob||button.dataset.car===carCurrent;
+    if(button.disabled!==disabled)button.disabled=disabled;
+    if(!disabled&&!tabStop)tabStop=button.dataset.car;
+    const index=button.dataset.car===tabStop?0:-1;
+    if(button.tabIndex!==index)button.tabIndex=index;
+    const pressed=String(button.dataset.car===carPicked);
+    if(button.getAttribute('aria-pressed')!==pressed)button.setAttribute('aria-pressed',pressed);
   }
 }
+function carPickerKey(event) {
+  if(carWorking||carJob||event.isComposing||event.keyCode===229||event.getModifierState('AltGraph')||event.altKey||event.shiftKey)return;
+  const search=$('carSearch');
+  if(event.ctrlKey||event.metaKey) {
+    if(event.code==='KeyF'){event.preventDefault();search.focus();search.select();}
+    return;
+  }
+  const input=event.target===search;
+  if(!input&&!event.target.closest('.car-choice'))return;
+  if(!['ArrowDown','ArrowUp'].includes(event.key)&&!(input&&event.key==='Enter'))return;
+  event.preventDefault();
+  const buttons=[...$('carResults').querySelectorAll('button:enabled')];
+  if(!buttons.length)return;
+  const selected=buttons.findIndex(button=>button.dataset.car===carPicked);
+  const next=input?(selected>=0?selected:event.key==='ArrowUp'?buttons.length-1:0)
+    :buttons.indexOf(event.target)+(event.key==='ArrowUp'?-1:1);
+  if(next<0){search.focus();return;}
+  const button=buttons[Math.min(next,buttons.length-1)];
+  button.click();
+  button.focus({preventScroll:true});
+  button.scrollIntoView({block:'nearest'});
+}
 function renderCars() {
-  const query=$('carSearch').value.trim().toLowerCase();
-  const matches=carCatalogue.filter(car=>`${car.name} ${car.model_code} ${car.car_id??''}`.toLowerCase().includes(query));
+  const terms=$('carSearch').value.toLowerCase().match(/\S+/g)||[];
+  const matches=carCatalogue.filter(car=>{
+    const text=`${car.name} ${car.model_code} ${car.car_id??''}`.toLowerCase();
+    return terms.every(term=>text.includes(term));
+  });
   if(!matches.some(car=>car.id===carPicked))carPicked=null;
   const list=$('carResults');list.replaceChildren();list.scrollTop=0;
   for(const car of matches) {
@@ -1283,25 +1314,31 @@ function renderCars() {
       if(carWorking||carJob||car.id===carCurrent)return;carPicked=car.id;refreshCars();
     });list.append(button);
   }
-  $('carResultCount').textContent=t`${matches.length} cars`;
+  $('carResultCount').textContent=matches.length===1?t`${matches.length} car`:t`${matches.length} cars`;
   if(!matches.length){const empty=document.createElement('p');empty.className='list-empty';empty.textContent=t('No cars match this search.');list.append(empty);}
   refreshCars();
+  if(carPicked&&$('carPicker').open)list.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:'nearest'});
 }
 async function chooseCar() {
   if(interactionBusy()||disposed||config.car_switch!==true||!flushNumeric())return;
-  $('carPicker').showModal();
-  if(carJob){carMessage('Preparation status is unresolved. Retry status or cancel before choosing another car.',true);refreshCars();return;}
-  carWorking=true;carCancelRequested=false;setBusy(true);carMessage('Reading local car catalogue...');
+  const dialog=$('carPicker');
+  if(carJob){dialog.showModal();carMessage('Preparation status is unresolved. Retry status or cancel before choosing another car.',true);refreshCars();return;}
+  carCatalogue=[];carPicked=null;carCancelRequested=false;
+  $('carResults').replaceChildren();$('carResultCount').textContent='';$('carSearch').value='';
+  dialog.showModal();
+  setBusy(true);carMessage('Reading local car catalogue...');$('carSearch').focus();
+  // Keep the search editable during discovery. A cancelled read must not populate a reopened picker.
+  const reading=carReading=readCarCatalogue();
   try {
-    const value=await readCarCatalogue();
-    if(disposed)return;
-    carCatalogue=value.cars;carCurrent=value.current;carPicked=null;$('carSearch').value='';renderCars();
+    const value=await reading;
+    if(disposed||reading!==carReading)return;
+    carCatalogue=value.cars;carCurrent=value.current;renderCars();
     carMessage(value.cars.length?'Choose a car. The current layout stays intact until the new car is ready.':'No car archives were found in the configured installation.');
-  } catch(error){if(!disposed){carCatalogue=[];carPicked=null;renderCars();carMessage(error.message,true);}}
-  finally{carWorking=false;if(!disposed)setBusy(false);}
+  } catch(error){if(!disposed&&reading===carReading)carMessage(error.message,true);}
+  finally{if(reading===carReading){carReading=null;if(!disposed)setBusy(false);}}
 }
 async function readCarCatalogue() {
-  const value=await api('cars');
+  const value=await api('cars',undefined,15000);
   if(value?.enabled!==true||!Array.isArray(value.cars)||value.cars.length>4096)throw Error('The car catalogue is unavailable.');
   const ids=new Set();
   const cars=value.cars.map(car=>{
@@ -1403,6 +1440,7 @@ async function switchCar(resume=false) {
 }
 function cancelCarSwitch() {
   if(carCommitting)return;
+  if(carReading){carReading=null;setBusy(false);$('carPicker').close();return;}
   if(carWorking||carJob){carCancelRequested=true;carMessage('Cancellation requested...');refreshCars();if(!carWorking)void switchCar(true);}
   else $('carPicker').close();
 }
@@ -1717,7 +1755,8 @@ async function initialize() {
   $('projectFile').addEventListener('cancel',()=>completeExternalPicker('project',true));
   $('saveProject').addEventListener('click',saveProject);
   $('chooseCar').addEventListener('click',()=>chooseCar());
-  $('carSearch').addEventListener('input',()=>{if(!carWorking&&!carJob)renderCars();});
+  $('carSearch').addEventListener('input',()=>{if(!carWorking&&!carJob&&!carReading)renderCars();});
+  $('carPicker').addEventListener('keydown',carPickerKey);
   $('switchCar').addEventListener('click',()=>switchCar());
   $('retryCarStatus').addEventListener('click',()=>switchCar(true));
   $('cancelCarSwitch').addEventListener('click',cancelCarSwitch);
@@ -1809,7 +1848,7 @@ async function initialize() {
   sectionCanvas.addEventListener('lostpointercapture',event=>{if(drag?.id===event.pointerId)finishDrag(true);});
   window.addEventListener('blur',()=>{finishDrag(true);finishTransform(true);});
   window.addEventListener('keydown',event=>{
-    if(disposed||event.isComposing||event.keyCode===229||event.getModifierState('AltGraph')||event.target.closest('dialog,[contenteditable=true]'))return;
+    if(disposed||event.isComposing||event.keyCode===229||event.getModifierState('AltGraph')||document.querySelector('dialog[open]')||event.target.closest('[contenteditable=true]'))return;
     const saveKey=(event.ctrlKey||event.metaKey)&&!event.altKey&&event.code==='KeyS';
     const numericField=Object.hasOwn(numeric,event.target.id);
     if(previewError&&saveKey&&(!event.target.closest('input,select,textarea')||numericField)){

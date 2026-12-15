@@ -44,6 +44,24 @@ class GarageWorkflowTests(unittest.TestCase):
             self.complete_garage_worker()
         self.assertEqual([], received)
 
+    def test_filtering_out_and_restoring_selection_cancels_pending_launch(self):
+        self.stock()
+        received = []
+        self.garage.stockStudioRequested.connect(received.append)
+        asset = SimpleNamespace(car_id=456, model_code="QA_STOCK")
+        with patch("kfps_ui.garage_service.resolve_body_vehicle", return_value=asset):
+            self.garage.openStudio()
+            self.garage.setSearch("No matches")
+            self.assertFalse(self.garage.selectedId)
+            self.garage.setSearch("")
+            self.assertEqual(self.garage.selectedId, "catalogue:456")
+            self.complete_garage_worker()
+            self.assertEqual([], received)
+            self.assertIn("cancelled", self.garage.status)
+            self.garage.openStudio()
+            self.complete_garage_worker()
+        self.assertEqual([{"car_id": 456, "model_code": "QA_STOCK"}], received)
+
     def test_stock_preview_has_explicit_mode_and_safe_retry(self):
         with patch.object(self.preview._tasks, "start", return_value=True) as start:
             self.assertTrue(self.preview.previewStockCar(VEHICLE))
@@ -82,6 +100,14 @@ class GarageWorkflowTests(unittest.TestCase):
         self.garage._sources_dirty = True
         self.garage._rebuild()
         return owned, package
+
+    def test_car_search_only_uses_eligible_artwork_titles(self):
+        self.artwork()
+        self.garage.setSearch("Owned")
+        self.assertEqual({r["carId"] for r in self.garage.cars.rows}, {123})
+        self.garage.setSearch("Other account")
+        self.assertFalse(self.garage.cars.rows)
+        self.assertFalse(self.garage.artworkOptions)
 
     def test_artwork_choices_use_current_copy_and_only_compatible_local_library(self):
         owned, package = self.artwork()

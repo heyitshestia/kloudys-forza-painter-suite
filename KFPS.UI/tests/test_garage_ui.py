@@ -451,6 +451,30 @@ def run(app, engine, shutdown):
                 assert garage.selectedId == garage.cars.rows[-1]['instanceId']
                 js(find('garageCars'), 'navigate({key: Qt.Key_Home, accepted: false}, currentIndex)')
                 assert garage.selectedId == garage.cars.rows[0]['instanceId']
+                from PySide6.QtTest import QTest
+                from PySide6.QtCore import Qt
+                search = find("garageSearch")
+                QTest.keyClick(window, Qt.Key_F, Qt.ControlModifier)
+                assert search.hasActiveFocus()
+                QTest.keyClick(window, Qt.Key_Z)
+                QTest.keyClick(window, Qt.Key_Return)  # beat the debounce
+                assert garage.searchText == 'z' and garage.visibleCount == 2, garage.searchText
+                assert garage.selectedId == garage.cars.rows[0]['instanceId']
+                assert js(find('garageCars'), 'currentItem.activeFocus')
+                QTest.keyClick(window, Qt.Key_F, Qt.ControlModifier)
+                QTest.keyClick(window, Qt.Key_X)
+                QTest.keyClick(window, Qt.Key_Down)
+                assert search.hasActiveFocus() and not garage.selectedId
+                assert js(find("garageNoMatches"), "visible && text === 'No matching cars'")
+                assert not js(find("garageOpenStudio"), "enabled")
+                assert not js(find("garageOpenPreview"), "enabled")
+                QTest.keyClick(window, Qt.Key_Escape)
+                assert garage.visibleCount == 81 and garage.selectedId == '1'
+                QTest.keyClick(window, Qt.Key_B)
+                QTest.keyClick(window, Qt.Key_Down)
+                assert garage.selectedId == garage.cars.rows[0]['instanceId'] == '3'
+                js(find("garageClearSearch"), "clicked()")
+                assert search.hasActiveFocus() and not garage.searchText and garage.selectedId == '3'
                 for name in ('garageFilter', 'garageSort', 'garageSearch'):
                     item = find(name)
                     point = item.mapToScene(QPointF(0, 0))
@@ -476,7 +500,8 @@ def run(app, engine, shutdown):
                 assert window.grabWindow().save(str(profile / 'catalogue.png'))
                 checked.extend(['stock-thumbnail', 'unowned-comparison-disabled', 'catalogue-owned-copy-merge',
                                 'owned-sort', 'livery-sort', 'view-preference-restart', 'catalogue-compact-controls',
-                                'square-thumbnail-grid', 'grid-keyboard-navigation', 'unapplied-saved-livery-filter'])
+                                'square-thumbnail-grid', 'grid-keyboard-navigation', 'unapplied-saved-livery-filter',
+                                'search-grid-handoff', 'filtered-selection-recovery'])
                 js(find('garageOpenPreview'), 'clicked()')
             elif stage[0] == 12:
                 if garage.busy: return
@@ -573,7 +598,7 @@ with patch.object(module.AppPaths, "discover", return_value=paths), patch.object
     assert module.main() == 0
 logging.shutdown()
 assert not errors, (errors, qml_errors)
-assert len(checked) == (43 if real_catalogue else 42), checked
+assert len(checked) == (45 if real_catalogue else 44), checked
 assert not qml_errors, qml_errors
 assert not resource_requests, resource_requests
 (profile / "result.json").write_text(json.dumps({"checked": checked, "theme": theme, "size": [width, height]}))

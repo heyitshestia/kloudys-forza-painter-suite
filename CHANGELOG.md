@@ -1,5 +1,12 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.16
+
+- Looking for a car? "S660 Honda" now works just as well as "Honda S660" in My Cars. You can also search by livery name.
+- Fixed Garage still offering to open a car you'd just filtered out. Clear the search and your selection comes back, unless you've picked something else.
+- In My Cars and Studio's car picker, hit Ctrl+F to search and Enter to select a result. You can use the arrow keys to move around, too.
+- You can start typing as soon as you hit Choose car in Studio. The search box stays put, and typing "S" won't switch you to Scale anymore.
+
 ## 3.2.15
 
 - Just exported a vinyl? Hit View in Game exports and KFPS takes you straight to it, even if an old search was hiding it.

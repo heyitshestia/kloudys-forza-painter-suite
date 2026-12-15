@@ -705,6 +705,7 @@ export default Object.freeze({
   "Current car: {0} / {1}": "현재 차량: {0} / {1}",
   "Unknown car ID": "알 수 없는 차량 ID",
   " / Current car": " / 현재 차량",
+  "{0} car": "차량 {0}대",
   "{0} cars": "차량 {0}대",
   "No cars match this search.": "검색과 일치하는 차량이 없습니다.",
   "Preparation status is unresolved. Retry status or cancel before choosing another car.": "준비 상태를 확인하지 못했습니다. 다른 차량을 선택하기 전에 상태를 다시 확인하거나 취소하세요.",

@@ -27,6 +27,15 @@ Item {
         return "Snapshot: " + (isNaN(date.getTime()) ? scanned : date.toISOString().slice(0, 16).replace("T", " ") + " UTC")
     }
     function fieldLabel(name) { return name.replace(/([a-z])([A-Z])/g, "$1 $2") }
+    Shortcut {
+        sequences: [StandardKey.Find]
+        enabled: root.visible && searchField.visible && searchField.enabled
+                 && !comparisonName.opened && !removeComparison.opened
+        onActivated: {
+            searchField.forceActiveFocus()
+            searchField.selectAll()
+        }
+    }
     function pauseBrowsing() {
         if (searchDelay.running) {
             searchDelay.stop()
@@ -225,8 +234,52 @@ Item {
                 Layout.minimumWidth: 80
                 placeholderText: "Search cars, copies or saved liveries"
                 text: root.service.searchText
+                maximumLength: 256
+                rightPadding: Theme.px(36)
+                function commitSearch() {
+                    searchDelay.stop()
+                    root.service.setSearch(text)
+                }
+                function resetSearch() {
+                    clear()
+                    commitSearch()
+                    forceActiveFocus()
+                }
+                function focusResult() {
+                    if (inputMethodComposing) return
+                    commitSearch()
+                    cars.forceLayout()
+                    if (!cars.count) return
+                    const index = root.service.selectedVisibleIndex()
+                    cars.choose(index < 0 ? 0 : index)
+                }
                 onTextEdited: searchDelay.restart()
-                Timer { id: searchDelay; interval: 150; onTriggered: root.service.setSearch(parent.text) }
+                onAccepted: focusResult()
+                Keys.onDownPressed: event => {
+                    event.accepted = !inputMethodComposing
+                    if (event.accepted) focusResult()
+                }
+                Keys.onEscapePressed: event => {
+                    event.accepted = !inputMethodComposing && text.length > 0
+                    if (event.accepted) resetSearch()
+                }
+                Timer { id: searchDelay; interval: 150; onTriggered: searchField.commitSearch() }
+                GhostButton {
+                    objectName: "garageClearSearch"
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: searchField.text.length > 0
+                    width: Theme.px(30)
+                    height: parent.height
+                    minimumWidth: 0
+                    leftPadding: 0
+                    rightPadding: 0
+                    dense: true
+                    text: "\u00d7"
+                    Accessible.name: "Clear search"
+                    toolTipText: "Clear search"
+                    onClicked: searchField.resetSearch()
+                }
             }
             KfpsComboBox {
                 objectName: "garageFilter"
@@ -281,6 +334,7 @@ Item {
                 cacheBuffer: cellHeight
                 boundsBehavior: Flickable.StopAtBounds
                 keyNavigationEnabled: false
+                enabled: !searchDelay.running
                 function navigate(event, fromIndex) {
                     let next = fromIndex
                     switch (event.key) {
@@ -293,6 +347,9 @@ Item {
                     default: return
                     }
                     event.accepted = true
+                    choose(next)
+                }
+                function choose(next) {
                     if (!count) return
                     currentIndex = Math.max(0, Math.min(count - 1, next))
                     positionViewAtIndex(currentIndex, GridView.Contain)
@@ -398,14 +455,16 @@ Item {
                     anchors.centerIn: parent
                     width: Math.max(0, parent.width - Theme.px(24))
                     horizontalAlignment: Text.AlignHCenter
+                    objectName: "garageNoMatches"
                     visible: cars.count === 0
                     color: Theme.muted
-                    text: root.service.busy ? "Reading garage..." : root.service.total ? "No matching cars" : "No garage cars loaded"
+                    text: root.service.busy ? "Reading garage..." : "No matching cars"
                 }
             }
             ScrollView {
                 id: detailsScroll
                 objectName: "garageDetails"
+                enabled: !searchDelay.running
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.preferredWidth: root.narrow ? root.width : Theme.px(320)
@@ -435,7 +494,11 @@ Item {
                         enabled: root.service.selectedId.length > 0 && !root.service.busy && !root.launchBusy
                         onClicked: { root.buildRequested(); root.service.openStudio() }
                     }
-                    CopyText { text: root.details.owned ? "Current body build / No artwork" : "Stock body / No artwork"; color: Theme.muted }
+                    CopyText {
+                        visible: root.service.selectedId.length > 0
+                        text: root.details.owned ? "Current body build / No artwork" : "Stock body / No artwork"
+                        color: Theme.muted
+                    }
                     Loader {
                         Layout.fillWidth: true
                         active: root.service.selectedId.length > 0
@@ -543,7 +606,7 @@ Item {
                         }
                     }
                     CopyText {
-                        visible: root.service.compareLabel.length > 0 && root.service.differences.length === 0
+                        visible: root.details.owned && root.service.compareLabel.length > 0 && root.service.differences.length === 0
                         text: "No saved-build differences"
                         color: Theme.muted
                     }

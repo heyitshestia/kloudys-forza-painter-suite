@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import threading
 
 from PySide6.QtCore import QObject, Property, Signal, Slot, QUrl
@@ -76,6 +77,7 @@ class GarageService(QObject):
         self._filter = "all"
         self._sort = "name"
         self._selected = ""
+        self._filtered_selection = ""
         self._compare = None
         self._names = {}
         self._catalogue_stamp = None
@@ -98,6 +100,7 @@ class GarageService(QObject):
         self._view_filter = None
         self._match_cache = None
         self._artwork_by_car = {}
+        self._artwork_titles = {}
         self._thread = None
         self._build_row = None
         self._build_serial = 0
@@ -650,7 +653,7 @@ class GarageService(QObject):
             same_profile = bool(before and before["scope"] and before["scope"] == after["scope"])
             same_snapshot = bool(before and before["sourceHash"] == after["sourceHash"])
             if result["source"] != self._source or not (same_profile or same_snapshot):
-                self._selected, self._compare = "", None
+                self._selected, self._filtered_selection, self._compare = "", "", None
                 self._note_id, self._project_status = "", ""
             if (same_snapshot and before["profile"] == after["profile"]
                     and before["cars"] == after["cars"]):
@@ -738,7 +741,8 @@ class GarageService(QObject):
             return
         rows = self._state["cars"] if self._state else None
         view_changed = self._sources_dirty or rows is not self._ordered_rows_source
-        query = self._search.strip().casefold()
+        # Allow "S660 Honda" as well as "Honda S660", keeping "Copy 2" and "Car 2" distinct.
+        query = tuple(re.findall(r"(?:copy|car) \d+|\S+", " ".join(self._search.casefold().split())))
         view_filter = (query, self._filter, self._sort)
         if not view_changed and view_filter == self._view_filter:
             self.changed.emit()
@@ -774,6 +778,8 @@ class GarageService(QObject):
                     artwork.setdefault(item["carId"], []).append({"path": path, "kind": kind,
                         "label": str(item.get("title") or file.stem) + (" / Package" if kind == "package" else " / Saved livery")})
             self._artwork_by_car = artwork
+            self._artwork_titles = {car: " ".join(item["label"] for item in items).casefold()
+                                    for car, items in artwork.items()}
             for source in sources:
                 if source.get("modelCode"):
                     names[source["carId"]] = str(source["modelCode"])
@@ -812,8 +818,13 @@ class GarageService(QObject):
                 continue
             if self._filter == "duplicates" and self._counts.get(row["carId"], 0) < 2:
                 continue
-            if query and query not in (row["title"] + " " + row["detail"] + " " + row["livery"]).casefold():
-                continue
+            if query:
+                car = row["carId"]
+                code = self._catalogue.get(car, {}).get("modelCode") or ""
+                haystack = " ".join((row["title"], row["detail"], row["livery"], code)).casefold()
+                titles = self._artwork_titles.get(car, "")
+                if not all(term in haystack or term in titles for term in query):
+                    continue
             selected.append(row)
         if self._sort == "owned":
             selected.sort(key=lambda r: not r["owned"])
@@ -822,23 +833,35 @@ class GarageService(QObject):
         visible_ids = tuple(row["instanceId"] for row in selected)
         self._view_filter = view_filter
         if view_changed or visible_ids != self._visible_ids:
+            # Remember a filtered car for clearing the search, but never offer actions
+            # or complete an in-flight Studio launch against a hidden selection.
+            previous = self._selected or self._filtered_selection
+            if previous and previous not in visible_ids:
+                self._filtered_selection = previous if any(r["instanceId"] == previous for r in self._ordered_rows) else ""
+                self._set_selection("")
+            elif self._filtered_selection:
+                self._set_selection(self._filtered_selection)
+                self._filtered_selection = ""
             self._visible_ids = visible_ids
             self._model.replace_if_changed(selected)
-        if self._selected and not self._row() and not any(r["instanceId"] == self._selected for r in self._ordered_rows):
-            self._selected = ""
         self.changed.emit()
 
     @Slot(str)
     def select(self, ident):
         if self._closed:
             return
+        self._filtered_selection = ""
+        if self._selected != ident:
+            self._set_selection(ident)
+            self.changed.emit()
+
+    def _set_selection(self, ident):
         if self._selected != ident:
             self._build_serial += 1
             self._model_choice = None
             self._model_missing = False
             self._selected = ident
             self._match_cache = None
-            self.changed.emit()
 
     @Slot()
     def pinComparison(self):
@@ -1067,6 +1090,8 @@ class GarageService(QObject):
             row = next((r for r in self._ordered_rows if r["instanceId"] == self._selected and not r["owned"]), None)
         if self._busy or self._closed or not row or (stock and artwork):
             return
+        if self._view_filter is not None and self._selected not in self._visible_ids:
+            return
         self._model_choice = None
         self._model_missing = False
         try:
@@ -1180,6 +1205,7 @@ class GarageService(QObject):
         self._indexed_rows, self._ordered_rows_source = None, None
         self._rows_by_id, self._ordered_rows = {}, []
         self._artwork_by_car = {}
+        self._artwork_titles = {}
         self._match_cache = None
         if self._thread:
             self._thread.join(timeout=5)

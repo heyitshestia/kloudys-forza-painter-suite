@@ -497,7 +497,7 @@ class GarageLoaderLifetimeTests(unittest.TestCase):
     incubation_timer.stop()
     assert incubation.incubatingObjectCount() == 0
     return result''', 1)
-        self.run_workflow(script, 'controlled-handoffs', 42)
+        self.run_workflow(script, 'controlled-handoffs', 44)
 
 
 if __name__ == '__main__':

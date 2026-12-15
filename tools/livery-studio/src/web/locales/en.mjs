@@ -705,6 +705,7 @@ export default Object.freeze({
   "Current car: {0} / {1}": "Current car: {0} / {1}",
   "Unknown car ID": "Unknown car ID",
   " / Current car": " / Current car",
+  "{0} car": "{0} car",
   "{0} cars": "{0} cars",
   "No cars match this search.": "No cars match this search.",
   "Preparation status is unresolved. Retry status or cancel before choosing another car.": "Preparation status is unresolved. Retry status or cancel before choosing another car.",
