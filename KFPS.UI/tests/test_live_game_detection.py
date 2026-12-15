@@ -145,6 +145,28 @@ class TransferServiceDetectionTests(unittest.TestCase):
             service.jsons.refreshRecent.assert_not_called()
             service.jsons.selectPath.assert_not_called()
 
+    def test_view_export_is_explicit_and_never_opens_failed_or_stale_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            service = self.make_service(Path(temp))
+            self.addCleanup(service.close)
+            service.jsons = Mock()
+            service._running = True
+            service._handle_line("KFPS_SELECTED_JSON:failed.json")
+            service.viewExport()
+            service._finished(1, QProcess.NormalExit)
+            service.viewExport()
+            service.jsons.revealOutput.assert_not_called()
+            service.jsons.refreshGameOutputs.assert_not_called()
+            self.assertNotIn("Saved to Game exports", service.liveLog)
+            service._buffer = b"KFPS_SELECTED_JSON:ok.json"
+            service._finished(0, QProcess.NormalExit)
+            service.jsons.revealOutput.assert_not_called()
+            service.jsons.revealOutput.return_value = False
+            service.viewExport()
+            service.jsons.revealOutput.assert_called_once_with("ok.json", 2)
+            self.assertIn("no longer available", service.liveLog)
+            self.assertFalse(service.lastOutput)
+
     def test_start_failure_is_visible_and_retry_keeps_the_count(self):
         with tempfile.TemporaryDirectory() as temp:
             service = self.make_service(Path(temp))

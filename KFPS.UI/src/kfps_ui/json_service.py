@@ -80,6 +80,7 @@ def build_startup_json_index_cache(
 class JsonService(QObject):
     changed = Signal()
     explorerAboutToReset = Signal()
+    outputRevealRequested = Signal()
     _previewReady = Signal(str, str, str)
     _indexReady = Signal(int, int, object, str)
 
@@ -109,6 +110,7 @@ class JsonService(QObject):
         self._operation_selection_json_count = 0
         self._selection_anchor_path = ""
         self._selection_revision = 0
+        self._pending_reveal = None
         self._management_status = ""
         self._current_folder = str(self._root())
         self._navigation_consumer = "outputs"
@@ -264,6 +266,7 @@ class JsonService(QObject):
         return str(root)
 
     def _restore_navigation(self, folder=None, category=False):
+        self._pending_reveal = None
         state = self._category_states.get((self._navigation_consumer, self._source), {})
         requested = folder if folder is not None else state.get("folder", str(self._root()))
         self._current_folder = self._safe_navigation_folder(requested)
@@ -1526,9 +1529,15 @@ class JsonService(QObject):
             return
         self._search_query = query
         self._explorer_scroll_y = 0.0
-        self._clear_explorer_selection(emit=False)
-        self._clear_selection(emit=False)
+        self._pending_reveal = None
+        # A category search also finds files in other folders. Keep a single
+        # result only if it is still visible after restoring this folder.
+        if query or self._navigation_consumer != "outputs" or len(self._explorer_selection) != 1:
+            self._clear_explorer_selection(emit=False)
+            self._clear_selection(emit=False)
         self._apply_search_filter()
+        if not query and self._explorer_selection and self._selected_path:
+            self._request_reveal()
 
     @Slot(str)
     def setSortMode(self, value):
@@ -1643,6 +1652,11 @@ class JsonService(QObject):
             return
         self._navigate_to_folder(str(Path(self._current_folder).parent), record_history=True)
 
+    @Slot(result=int)
+    def selectedExplorerIndex(self):
+        path = self._explorer_selection[0] if len(self._explorer_selection) == 1 else self._selected_path
+        return self._explorer_index_by_key.get(self._preview_key(path), -1) if path else -1
+
     @Slot(int, bool, bool)
     def selectExplorerEntry(self, index, control, shift):
         if not 0 <= index < len(self._explorer_rows):
@@ -1654,13 +1668,12 @@ class JsonService(QObject):
         key = self._preview_key(path)
         previous_keys = set(self._explorer_selection_keys)
 
+        self._pending_reveal = None
+        if shift and not self._selection_anchor_path and self._selected_path:
+            self._selection_anchor_path = self._selected_path
         if shift and self._selection_anchor_path:
             anchor_key = self._preview_key(self._selection_anchor_path)
-            anchor_index = next(
-                (position for position, candidate in enumerate(self._explorer_rows)
-                 if self._preview_key(candidate.get("path")) == anchor_key),
-                index,
-            )
+            anchor_index = self._explorer_index_by_key.get(anchor_key, index)
             start, end = sorted((anchor_index, index))
             range_paths = [
                 str(candidate.get("path") or "")
@@ -1685,7 +1698,9 @@ class JsonService(QObject):
             else:
                 self._explorer_selection.append(path)
                 self._explorer_selection_keys.add(key)
-            self._selection_anchor_path = path
+            self._selection_anchor_path = path if key in self._explorer_selection_keys else (
+                self._explorer_selection[-1] if self._explorer_selection else ""
+            )
         else:
             self._explorer_selection = [path]
             self._explorer_selection_keys = {key}
@@ -1694,6 +1709,8 @@ class JsonService(QObject):
         selected = key in self._explorer_selection_keys
         if selected and not row.get("isFolder"):
             self._select_path(path, queue_preview=not (control or shift), emit=False)
+        elif len(self._explorer_selection) == 1 and self._preview_key(self._explorer_selection[0]) in self._explorer_json_keys:
+            self._select_path(self._explorer_selection[0], queue_preview=False, emit=False)
         elif self._selected_path and self._preview_key(self._selected_path) not in self._explorer_selection_keys:
             self._clear_selection(emit=False)
         self._sync_explorer_selection_model(previous_keys)
@@ -1739,7 +1756,9 @@ class JsonService(QObject):
                 self._explorer_operable_keys.add(key)
             if row.get("entryKind") == "json":
                 self._explorer_json_keys.add(key)
-            if not row.get("isFolder"):
+            if row.get("isFolder"):
+                self._clear_selection(emit=False)
+            else:
                 self._select_path(path, queue_preview=False, emit=False)
             self._sync_explorer_selection_model(previous_keys)
             self._selection_revision += 1
@@ -2587,6 +2606,8 @@ class JsonService(QObject):
                 self.changed.emit()
             return
         selected = self._selected_path
+        if len(self._explorer_selection) == 1:
+            selected = self._explorer_selection[0]
         if (selected and Path(selected).is_file()
                 and self._preview_key(selected) in self._explorer_json_keys):
             self._select_path(selected, log=False, queue_preview=False)
@@ -2616,12 +2637,13 @@ class JsonService(QObject):
 
     @staticmethod
     def _row_matches_search(row, query):
-        terms = [term for term in re.split(r"\s+", query) if term]
-        name = str(row.get("displayName") or "")
-        file_name = str(row.get("name") or "")
-        stem = Path(file_name).stem
-        haystack = " ".join([name, file_name, stem]).casefold()
-        return all(term in haystack for term in terms)
+        # Do not let the common .json suffix match every short search ("n",
+        # "so", etc.). Still accept a full filename pasted from Explorer.
+        name = str(row.get("displayName") or "").casefold()
+        file_name = str(row.get("name") or "").casefold()
+        titles = name.removesuffix(".json") + " " + file_name.removesuffix(".json")
+        return all(term in titles or ("." in term and (term in file_name or term in name))
+                   for term in query.split())
 
     def _files(self, root: Path, generated: bool):
         out = []
@@ -3021,17 +3043,55 @@ class JsonService(QObject):
                 shutil.copy2(source, target)
                 self.log.append(f"Copied manual JSON to Exported: {target}")
 
-            # An explicit Add JSON should reveal the file even if Game exports
-            # was last left inside a subfolder or filtered to other vinyls.
-            self.openExplorerFolder(str(root))
-            row = {"name": target.name, "displayName": self._display_name_for_json(target)}
-            if self._search_query and not self._row_matches_search(row, self._search_query.casefold()):
-                self.clearSearch()
-            self._clear_explorer_selection(emit=False)
-            self.refresh()
-            self.selectPath(str(target))
+            self.revealOutput(str(target), 2)
         except Exception as exc:
             self.log.append(f"Manual JSON copy failed: {exc}", "error")
+
+    @Slot(str, int, result=bool)
+    def revealOutput(self, value, source):
+        """Explicit result navigation only. Background transfers never change selection."""
+        if self._closed or source not in range(len(self._source_roots())):
+            return False
+        try:
+            target = validated_output_file(self.paths, value)
+            if self._managed_source_for_path(target) != source or not self._explorer_json_visible(target):
+                return False
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+        self.setNavigationConsumer("outputs")
+        folder = target.parent if self._is_accessible_managed_folder(target.parent, source) else self._source_roots()[source]
+        if not self._navigate_to_folder(str(folder)):
+            return False
+        row = {"name": target.name, "displayName": self._display_name_for_json(target)}
+        if self._search_query and not self._row_matches_search(row, self._search_query.casefold()):
+            self.clearSearch()
+        self._clear_explorer_selection(emit=False)
+        self._navigation_initial_selection = False
+        if self._preview_key(target) not in self._explorer_json_keys:
+            self.refresh()
+        self.selectPath(str(target))
+        if not self._selected_path or not self._same_path(target, self._selected_path):
+            return False
+        self._request_reveal()
+        return True
+
+    def _request_reveal(self):
+        self._pending_reveal = (self.navigationKey, self._selected_path)
+        self.outputRevealRequested.emit()
+
+    @Slot(result=int)
+    def takeOutputReveal(self):
+        # The gallery may not exist yet, or its asynchronous index may still be
+        # catching up. Do not scroll a different selection on a later refresh.
+        if (not self._pending_reveal or len(self._explorer_selection) > 1
+                or self._pending_reveal != (self.navigationKey, self._selected_path)):
+            self._pending_reveal = None
+            return -1
+        index = self.selectedExplorerIndex()
+        if index >= 0:
+            self._pending_reveal = None
+        return index
 
     @Slot()
     def refreshRecent(self):

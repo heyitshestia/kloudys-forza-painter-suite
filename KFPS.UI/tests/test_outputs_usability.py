@@ -232,6 +232,76 @@ class OutputsUsabilityTests(unittest.TestCase):
         self.assertLessEqual(len(service._back_history), 64)
         self.assertLessEqual(len(service.searchQuery), 512)
 
+    def test_selection_tracks_remaining_vinyl_and_folder_context(self):
+        service = self.service
+        self.select("Alpha.json")
+        rows = {row["name"]: i for i, row in enumerate(service.explorerModel.rows)}
+        service.selectExplorerEntry(rows["Beta.json"], True, False)
+        service.selectExplorerEntry(rows["Beta.json"], True, False)
+        self.assertEqual(service.explorerSelectionCount, 1)
+        self.assertEqual(service.selectedExplorerIndex(), rows["Alpha.json"])
+        self.assertEqual(Path(service.selectedPath).name, "Alpha.json")
+        service.prepareExplorerContextSelection(rows["Review"])
+        self.assertEqual(service.selectedPath, "")
+        self.assertEqual(service.selectedExplorerIndex(), rows["Review"])
+
+    def test_short_queries_ignore_json_suffix_but_still_accept_complete_filenames(self):
+        for query, expected in (("n", []), ("so", []), ("PH", ["Alpha.json"]),
+                                ("BETA.JSON", ["Beta.json"]), ("beta .json", ["Beta.json"])):
+            with self.subTest(query=query):
+                self.service.setSearchQuery(query)
+                self.assertEqual([row["name"] for row in self.service.explorerModel.rows], expected)
+
+    def test_clear_search_keeps_only_a_visible_single_result(self):
+        service = self.service
+        service.setSearchQuery("Beta")
+        self.select("Beta.json")
+        service.clearSearch()
+        self.assertEqual(Path(service.selectedPath).name, "Beta.json")
+        self.assertEqual(service.takeOutputReveal(), service.selectedExplorerIndex())
+        self.assertEqual(service.takeOutputReveal(), -1)
+        service.setSearchQuery("Child")
+        self.select("Child.json")
+        service.clearSearch()
+        self.assertFalse(service.selectedPath)
+        self.assertEqual(service.takeOutputReveal(), -1)
+
+    def test_reveal_handles_stale_filter_nested_folder_and_index_lag(self):
+        service = self.service
+        service.setSource(2)
+        service.setSearchQuery("Alpha")
+        self.select("Alpha.json")
+        service.setSource(0)
+        target = self.roots[2] / "New.json"
+        self.write_json(target)
+        self.assertTrue(service.revealOutput(str(target), 2))
+        self.assertFalse(service.searchQuery)
+        self.assertEqual(service.takeOutputReveal(), -1)
+        self.reindex()
+        service._load_source()
+        self.assertEqual(Path(service.selectedPath), target)
+        self.assertGreaterEqual(service.takeOutputReveal(), 0)
+        self.assertEqual(service.takeOutputReveal(), -1)
+        child = self.roots[2] / "Review" / "Child.json"
+        self.assertTrue(service.revealOutput(str(child), 2))
+        self.assertEqual(Path(service.currentFolder), child.parent)
+        self.assertEqual(Path(service.selectedPath), child)
+        service.goUp()
+        self.assertEqual(service.takeOutputReveal(), -1)
+
+    def test_reveal_rejects_wrong_category_missing_or_excluded_file_and_respects_new_selection(self):
+        service = self.service
+        private = self.roots[2] / "settings.json"
+        self.write_json(private)
+        for target in (private, self.roots[0] / "Alpha.json", self.roots[2] / "Gone.json"):
+            self.assertFalse(service.revealOutput(str(target), 2))
+            self.assertEqual(service.sourceIndex, 0)
+        service.setSearchQuery("a")
+        self.assertTrue(service.revealOutput(str(self.roots[0] / "Beta.json"), 0))
+        self.assertEqual(service.searchQuery, "a")
+        self.select("Alpha.json")
+        self.assertEqual(service.takeOutputReveal(), -1)
+
     def test_workspace_result_selects_outputs_before_category_and_path(self):
         service = self.service
         service.setSearchQuery("Alpha")

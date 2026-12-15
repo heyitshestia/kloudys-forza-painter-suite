@@ -1,5 +1,12 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.15
+
+- Just exported a vinyl? Hit View in Game exports and KFPS takes you straight to it, even if an old search was hiding it.
+- You can now use Ctrl+F in Outputs, move between vinyls with the arrow keys and hit Enter to preview one. Searching for "n" won't find every single .json anymore either.
+- Fixed a few cases where Outputs had one vinyl highlighted but was still trying to use another one. The buttons stay put when you select more than one, too.
+- Live game now shows how many layers are in your file separately from the count you enter for the open group in game.
+
 ## 3.2.14
 
 - Typed in 715 layers and came back to 3000? Outputs now remembers your layer count, game, store and transfer settings until you close KFPS.

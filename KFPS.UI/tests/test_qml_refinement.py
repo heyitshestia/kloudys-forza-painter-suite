@@ -418,7 +418,8 @@ class QmlRefinementTests(unittest.TestCase):
             self.assertIn("onClicked: " + action, outputs[gallery:])
         self.assertIn('objectName: "ImportOfflineLibrary"', outputs[outputs.index("id: importSetupScroll"):scroll_end])
         self.assertIn('objectName: "LiveExport"', outputs[scroll_end:gallery])
-        self.assertIn('text: "Export to file"', outputs[scroll_end:])
+        self.assertIn('"Exporting..." : "Export to file"', outputs[scroll_end:gallery])
+        self.assertIn('objectName: "ViewGameExport"', outputs[outputs.index("id: importSetupScroll"):scroll_end])
         self.assertIn("onClicked: transferService.exportJson", outputs[scroll_end:])
 
     def test_outputs_use_explorer_style_selection_and_confirmed_mixed_deletion(self):

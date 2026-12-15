@@ -106,6 +106,9 @@ SCRIPT = textwrap.dedent(r'''
             value = command.evaluate()[0]
             assert not command.hasError(), command.error().toString()
             return value
+        def press(key, modifiers=Qt.NoModifier):
+            for kind in (QEvent.KeyPress, QEvent.KeyRelease):
+                QCoreApplication.sendEvent(window, QKeyEvent(kind, key, modifiers))
         def tab(index):
             return find("OutputCategoryTab:" + str(index))
         def choose(index):
@@ -174,9 +177,29 @@ SCRIPT = textwrap.dedent(r'''
                     js(search, 'text = "QA 1 - 2"; textEdited()')
                     assert len(service.explorerModel.rows) == 1
                     assert service.explorerModel.rows[0]["name"] == "QA 1 - 2.json"
+                    search.forceActiveFocus()
+                    press(Qt.Key_Return)
+                    assert find("OutputFiles").hasActiveFocus()
+                    assert Path(service.selectedPath).name == "QA 1 - 2.json"
+                    press(Qt.Key_Return)
+                    assert js(page, "jsonInfoPopup.visible && infoCardName === jsonService.selectedName")
+                    js(page, "jsonInfoPopup.close()")
+                    js(find("ClearOutputSearch"), "click()")
+                    assert not service.searchQuery and Path(service.selectedPath).name == "QA 1 - 2.json"
                     js(search, 'text = "not present"; textEdited()')
                     assert len(service.explorerModel.rows) == 0
-                    js(search, 'text = ""; textEdited()')
+                    search.forceActiveFocus()
+                    press(Qt.Key_Escape)
+                    assert not service.searchQuery and not search.property("text")
+                    files = find("OutputFiles")
+                    files.forceActiveFocus()
+                    press(Qt.Key_Home)
+                    press(Qt.Key_Right, Qt.ShiftModifier)
+                    assert service.explorerSelectionCount == 2
+                    press(Qt.Key_Left, Qt.ShiftModifier)
+                    assert service.explorerSelectionCount == 1 and service.selectedExplorerIndex() == 0
+                    press(Qt.Key_End)
+                    assert service.selectedExplorerIndex() == 3
                     js(find("OutputSort"), 'currentIndex = 3; activated(3)')
                     assert [row["layers"] for row in service.explorerModel.rows] == [4, 3, 2, 1]
                     tab(1).forceActiveFocus()
@@ -367,7 +390,7 @@ SCRIPT = textwrap.dedent(r'''
                     assert find("TransferVinyl").isVisible()
                     assert find("TransferHeading").property("title") == "Send to game"
                     game.setProperty("currentIndex", previous)
-                    assert find("TransferDestination").property("text") != offline
+                    assert find("TransferDestination").property("text").startswith("1 layer in file / ")
                     assert not find("OfflineLibraryControls").isVisible()
                     assert find("LiveImport").isVisible() and find("LiveExport").isVisible()
                     from game_adapters import ADAPTERS, RunningGameProcess
@@ -394,7 +417,10 @@ SCRIPT = textwrap.dedent(r'''
                             assert args[args.index("--layer-count") + 1] == "715"
                             assert "--clear-unused" not in args
                             assert not count.isEnabled()
+                            assert find(button).property("text") == ("Exporting..." if button == "LiveExport" else "Importing...")
+                            assert not find("ViewGameExport").isVisible()
                             transfer._finished(0, QProcess.NormalExit)
+                            assert find("LiveExport").property("text") == "Export to file"
                             assert count.isEnabled() and count.property("text") == "715"
                             launch.reset_mock()
                     if theme == "Night Blossom":
@@ -433,6 +459,34 @@ SCRIPT = textwrap.dedent(r'''
                     assert search.property("text") == service.searchQuery == "QA 1"
                     assert window.grabWindow().save(str(profile / "outputs-actions.png"))
                     timer.stop()
+                    service.setSource(2)
+                    service.setSearchQuery("QA 2 - 0")
+                    service.setSource(0)
+                    js(find("OutputsPage"), "showTransferSetup = true; liveTransfer = true")
+                    def pinned_positions():
+                        app.processEvents()
+                        window.grabWindow()
+                        return [find(name).mapToScene(QPointF()).y() for name in ("LiveImport", "LiveExport")]
+                    pinned = pinned_positions()
+                    result = roots[2] / "QA 2 - 2.json"
+                    with patch("kfps_ui.transfer_service.detect_single_running_game", return_value=target), \
+                            patch.object(transfer._process, "start") as launch:
+                        js(find("LiveExport"), "click()")
+                        assert launch.call_count == 1
+                    transfer._buffer = ("KFPS_SELECTED_JSON:" + str(result)).encode()
+                    transfer._finished(0, QProcess.NormalExit)
+                    assert service.sourceIndex == 0 and service.searchQuery == "QA 1"
+                    assert find("ViewGameExport").isVisible()
+                    assert pinned_positions() == pinned, (pinned, pinned_positions())
+                    assert window.grabWindow().save(str(profile / "outputs-result.png"))
+                    js(find("ViewGameExport"), "click()")
+                    app.processEvents()
+                    assert find("OutputFiles").isVisible() and not service.searchQuery
+                    assert service.sourceIndex == 2 and Path(service.selectedPath) == result
+                    assert service.selectedExplorerIndex() >= 0
+                    assert find("OutputFiles").hasActiveFocus()
+                    press(Qt.Key_Return)
+                    assert js(find("OutputsPage"), "jsonInfoPopup.visible && infoCardPath === jsonService.selectedPath")
                     app.quit()
                     return
                 stage[0] += 1
@@ -485,7 +539,7 @@ class OutputCategoryTabsTests(unittest.TestCase):
                     case = "community" if os.environ.get("KFPS_OUTPUTS_SINGLE_CASE") else "outputs"
                     target = Path(evidence) / case / (theme.replace(" ", "-") + "-" + scale)
                     target.mkdir(parents=True, exist_ok=True)
-                    for name in ("outputs.png", "outputs-actions.png", "liveries.png", "result.json"):
+                    for name in ("outputs.png", "outputs-actions.png", "outputs-result.png", "liveries.png", "result.json"):
                         if (profile / name).is_file():
                             shutil.copy2(profile / name, target / name)
                     (target / "process.log").write_text(process.stdout + process.stderr, encoding="utf-8")

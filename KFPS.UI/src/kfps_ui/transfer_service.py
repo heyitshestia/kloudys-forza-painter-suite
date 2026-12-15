@@ -103,6 +103,8 @@ class TransferService(QObject):
         self._gate_timer.timeout.connect(self._tick_gate)
         self._status = "Ready"
         self._output_draft = {}
+        self._operation = ""
+        self._pending_output = ""
         self._last_output = ""
         self._buffer = b""
         self._live_log_lines: list[str] = []
@@ -132,6 +134,10 @@ class TransferService(QObject):
     @Property(bool, notify=changed)
     def running(self):
         return self._running or bool(self._gate)
+
+    @Property(str, notify=changed)
+    def activeOperation(self):
+        return self._operation if self._running else ""
 
     @Property(str, notify=changed)
     def preflightState(self):
@@ -175,6 +181,16 @@ class TransferService(QObject):
     @Property(str, notify=changed)
     def lastOutput(self):
         return self._last_output
+
+    @Slot(result=bool)
+    def viewExport(self):
+        if self._closed or self.running or not self._last_output:
+            return False
+        if self.jsons.revealOutput(self._last_output, 2):
+            return True
+        self._last_output = ""
+        self._set_live_log(["The exported file is no longer available. Check Game exports."])
+        return False
 
     @Property(str, notify=changed)
     def liveLog(self):
@@ -661,6 +677,7 @@ class TransferService(QObject):
 
     def _live_target_for_count(self, layers):
         self._gate_detail = ""
+        self._last_output = ""
         if type(layers) is not int or not 1 <= layers <= 3000:
             message = "Enter a layer count from 1 to 3000."
         else:
@@ -688,6 +705,8 @@ class TransferService(QObject):
         self._gate_detail = ""
         self._open_full_transfer_log()
         self._running = True
+        self._operation = args[0]
+        self._pending_output = ""
         self._last_output = ""
         self._status = status
         self._buffer = b""
@@ -848,10 +867,7 @@ class TransferService(QObject):
     def _handle_line(self, line):
         self._write_full_transfer_log(line)
         if line.startswith("KFPS_SELECTED_JSON:") or line.startswith("WPF_SELECTED_JSON:"):
-            selected = line.split(":", 1)[1].strip()
-            self._last_output = selected
-            self.jsons.refreshGameOutputs()
-            self._queue_live_log([f"Saved to Game exports: {Path(selected).name}"])
+            self._pending_output = line.split(":", 1)[1].strip()
             return
         if self._stream_live_transfer_line(line):
             self.log.append(line, update_status=False)
@@ -892,6 +908,12 @@ class TransferService(QObject):
             status, final_line = "Complete", "Transfer finished."
         else:
             status, final_line = f"Failed (exit {code})", f"Transfer failed with exit code {code}."
+        # The bridge may report a path before its final exit status is known.
+        self._last_output = self._pending_output if success else ""
+        self._pending_output = ""
+        if self._last_output:
+            self.jsons.refreshGameOutputs()
+            self._queue_live_log([f"Saved to Game exports: {Path(self._last_output).name}"])
         self._queue_live_log([final_line])
         self._flush_live_log()
         self._close_full_transfer_log()

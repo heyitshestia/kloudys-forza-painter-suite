@@ -91,8 +91,10 @@ Item {
         transferReady = true
     }
     onVisibleChanged: {
-        if (visible)
+        if (visible) {
             jsonService.setNavigationConsumer("outputs")
+            if (transferReady) files.restoreNavigation()
+        }
     }
     readonly property bool headerAlignmentAvailable: root.wide
                                                      && importSetupCard.width > 0
@@ -195,6 +197,7 @@ Item {
         iconName: ["editor", "transfer", "transfer", "folder"][index]
         readonly property string reason: root.artworkActionReason(actionKey, actionOwner.availability)
         enabled: reason.length === 0
+        labelColor: enabled ? Theme.text : Theme.subtle
         toolTipText: reason || ["Edit this vinyl without changing the original file.",
             "Send this vinyl to Livery Studio for placement on a car.",
             "Review the selected vinyl and choose a game save or the running game.",
@@ -228,17 +231,30 @@ Item {
         Text {
             objectName: actions.namePrefix + "Explanation"
             Layout.fillWidth: true
-            text: actions.availability.reason || actions.availability.exportReason
+            Layout.minimumHeight: actions.namePrefix === "OutputAction" ? Theme.px(14) : 0
+            text: (actions.selectionCount > 1 ? actions.selectionCount + " items selected. " : "")
+                  + (actions.availability.reason || actions.availability.exportReason
                   || (editorService.launching ? "The vinyl editor is starting."
                       : editorService.studioLaunching ? "Livery Studio is starting."
                       : transferService.preflightState ? "Live transfer pending."
-                      : transferService.running || cgroupLibraryService.running ? "A game transfer is already running." : "")
-            visible: text.length > 0
+                      : transferService.running || cgroupLibraryService.running ? "A game transfer is already running." : ""))
+            visible: text.length > 0 || actions.namePrefix === "OutputAction"
             textFormat: Text.PlainText
             color: Theme.muted
             font.family: Theme.fontFamily
             font.pixelSize: Theme.px(10)
             wrapMode: Text.Wrap
+        }
+    }
+
+    Shortcut {
+        sequences: [StandardKey.Find]
+        enabled: root.visible && outputSearch.visible && outputSearch.enabled
+                 && !jsonInfoPopup.opened && !outputNameDialog.opened && !artworkContextMenu.opened
+                 && !outputContextMenus.opened
+        onActivated: {
+            outputSearch.forceActiveFocus()
+            outputSearch.selectAll()
         }
     }
 
@@ -393,7 +409,9 @@ Item {
                         Text {
                             Layout.fillWidth: true
                             objectName: "TransferDestination"
-                            text: root.destination
+                            text: root.liveTransfer && root.singleVinyl && Number(jsonService.selectedLayers) > 0
+                                  ? jsonService.selectedLayers + (jsonService.selectedLayers === "1" ? " layer" : " layers") + " in file / " + root.destination
+                                  : root.destination
                             textFormat: Text.PlainText
                             color: Theme.primaryBright
                             font.family: Theme.fontFamily
@@ -423,7 +441,7 @@ Item {
                             visible: root.liveTransfer
                             Label {
                                 Layout.fillWidth: true
-                                text: root.validLayers ? "Template layers" : "Enter a layer count from 1 to 3000"
+                                text: root.validLayers ? "Layers in the open game group" : "Enter a layer count from 1 to 3000"
                                 color: root.validLayers ? Theme.text : Theme.warning
                                 wrapMode: Text.Wrap
                             }
@@ -806,11 +824,30 @@ Item {
                     onClicked: cgroupLibraryService.createLayerGroupFromSelectedJson(jsonService.selectedPath, offlineGame.currentText, offlineDestination.visible && offlineStore.currentIndex === 1 ? "steam" : "wgs")
                 }
 
+                GhostButton {
+                    objectName: "ViewGameExport"
+                    Layout.fillWidth: true
+                    minimumWidth: 0
+                    visible: root.liveTransfer && !transferService.running && !!transferService.lastOutput
+                    enabled: !root.transferBusy
+                    text: "View in Game exports"
+                    iconName: "folder"
+                    dense: true
+                    toolTipText: "Select the exported vinyl in Outputs."
+                    onClicked: {
+                        if (transferService.viewExport()) {
+                            root.showTransferSetup = false
+                            files.forceActiveFocus()
+                        }
+                    }
+                }
+
                 PrimaryButton {
                     visible: root.liveTransfer && !transferService.preflightState
                     Layout.fillWidth: true
                     objectName: "LiveImport"
-                    text: jsonService.selectedIsGameLibraryItem ? "Already in Library" : (transferService.running ? "Working..." : "Import to game")
+                    text: transferService.activeOperation === "import" ? "Importing..."
+                          : jsonService.selectedIsGameLibraryItem ? "Already in Library" : "Import to game"
                     iconName: "transfer"
                     toolTipText: jsonService.selectedIsGameLibraryItem
                                  ? "Library items already came from game save files and cannot be imported through live memory from this view."
@@ -824,7 +861,7 @@ Item {
                     minimumWidth: 0
                     objectName: "LiveExport"
                     visible: root.liveTransfer && !transferService.preflightState
-                    text: "Export to file"
+                    text: transferService.activeOperation === "export" ? "Exporting..." : "Export to file"
                     iconName: "transfer"
                     dense: root.compactHeight
                     toolTipText: "Auto-detect the running supported game, read its open vinyl group, and save it as a KFPS JSON."
@@ -1195,7 +1232,40 @@ Item {
                                     dense: true
                                     enabled: jsonService.currentFolder.length > 0
                                     placeholderText: "Search this category"
-                                    toolTipText: "Filter the current output source by vinyl name. Empty the box to show everything again."
+                                    toolTipText: "Filter this category by vinyl name."
+                                    rightPadding: Theme.px(36)
+                                    function resetSearch() {
+                                        clear()
+                                        jsonService.clearSearch()
+                                        forceActiveFocus()
+                                    }
+                                    function focusResult() {
+                                        if (files.count === 0) return
+                                        const index = jsonService.selectedExplorerIndex()
+                                        files.choose(index >= 0 ? index : 0, false)
+                                    }
+                                    onAccepted: focusResult()
+                                    Keys.onDownPressed: focusResult()
+                                    Keys.onEscapePressed: {
+                                        if (text.length) resetSearch()
+                                        else files.forceActiveFocus()
+                                    }
+                                    GhostButton {
+                                        objectName: "ClearOutputSearch"
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: outputSearch.text.length > 0
+                                        width: Theme.px(30)
+                                        height: parent.height
+                                        minimumWidth: 0
+                                        leftPadding: 0
+                                        rightPadding: 0
+                                        dense: true
+                                        text: "\u00d7"
+                                        Accessible.name: "Clear search"
+                                        toolTipText: "Clear search"
+                                        onClicked: outputSearch.resetSearch()
+                                    }
                                     Component.onCompleted: text = jsonService.searchQuery
                                     onTextEdited: {
                                         jsonService.setSearchQuery(text)
@@ -1235,11 +1305,13 @@ Item {
                                 }
 
                                 Text {
-                                    Layout.maximumWidth: Theme.px(180)
+                                    Layout.preferredWidth: Theme.px(138)
+                                    Layout.minimumWidth: Theme.px(74)
+                                    Layout.maximumWidth: Theme.px(138)
                                     text: jsonService.explorerSummary.replace(/•/g, "/")
                                     color: Theme.subtle
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.px(9.4)
+                                    font.pixelSize: Theme.px(11)
                                     horizontalAlignment: Text.AlignRight
                                     elide: Text.ElideRight
                                 }
@@ -1263,6 +1335,30 @@ Item {
                                     property int columns: Math.max(1, Math.floor(width / Theme.px(root.compactHeight ? 148 : 180)))
                                     cellWidth: Math.max(Theme.px(138), width / columns)
                                     cellHeight: Theme.px(root.compactHeight ? 158 : 186)
+                                    keyNavigationEnabled: false
+                                    function choose(index, extend) {
+                                        if (index < 0 || index >= count) return
+                                        forceActiveFocus()
+                                        currentIndex = index
+                                        jsonService.selectExplorerEntry(index, false, extend)
+                                        positionViewAtIndex(index, GridView.Contain)
+                                    }
+                                    function openEntry(index) {
+                                        if (index < 0 || index >= count) return
+                                        const entry = model.get(index)
+                                        if (!entry.path) return
+                                        if (entry.isFolder) {
+                                            jsonService.openExplorerFolder(entry.path)
+                                            return
+                                        }
+                                        jsonService.selectExplorerEntry(index, false, false)
+                                        root.infoCardName = entry.displayName
+                                        root.infoCardDetail = entry.detailText.replace(/•/g, "/")
+                                        root.infoCardFolder = entry.folder
+                                        root.infoCardPath = entry.path
+                                        root.infoCardPreview = entry.previewUrl
+                                        jsonInfoPopup.open()
+                                    }
                                     property bool restoringNavigation: true
                                     property string scrollNavigationKey: ""
                                     function restoreNavigation() {
@@ -1276,6 +1372,13 @@ Item {
                                         contentY = originY + Math.max(0, Math.min(jsonService.explorerScrollY,
                                                                                contentHeight - height))
                                         restoringNavigation = false
+                                        if (root.visible && jsonService.navigationConsumer === "outputs") {
+                                            const index = jsonService.takeOutputReveal()
+                                            if (index >= 0) {
+                                                root.showTransferSetup = false
+                                                positionViewAtIndex(index, GridView.Contain)
+                                            }
+                                        }
                                         visiblePreviews.restart()
                                     }
                                     // Wait for scrolling to settle. Request only missing visible tiles,
@@ -1308,6 +1411,7 @@ Item {
                                     Connections {
                                         target: jsonService
                                         function onExplorerAboutToReset() { files.restoringNavigation = true; files.cancelFlick() }
+                                        function onOutputRevealRequested() { files.restoreNavigation() }
                                     }
                                     Connections {
                                         target: jsonService.explorerModel
@@ -1333,12 +1437,30 @@ Item {
                                         } else if (event.key === Qt.Key_A && (event.modifiers & Qt.ControlModifier)) {
                                             jsonService.selectAllExplorerEntries()
                                             event.accepted = true
+                                        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                                                   && jsonService.explorerSelectionCount <= 1) {
+                                            openEntry(jsonService.selectedExplorerIndex())
+                                            event.accepted = true
+                                        } else if (count && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier))
+                                                   && [Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down,
+                                                       Qt.Key_Home, Qt.Key_End].includes(event.key)) {
+                                            const from = jsonService.explorerSelectionCount > 1 ? currentIndex : jsonService.selectedExplorerIndex()
+                                            const step = event.key === Qt.Key_Left ? -1 : event.key === Qt.Key_Right ? 1
+                                                       : event.key === Qt.Key_Up ? -columns : columns
+                                            const next = event.key === Qt.Key_End ? count - 1
+                                                       : event.key === Qt.Key_Home || from < 0 ? 0
+                                                       : Math.max(0, Math.min(count - 1, from + step))
+                                            choose(next, !!(event.modifiers & Qt.ShiftModifier) && from >= 0)
+                                            event.accepted = true
                                         } else if (event.key === Qt.Key_Delete && jsonService.fileOperationSelectionCount > 0) {
                                             deleteSelectedEntriesDialog.open()
                                             event.accepted = true
                                         } else if (event.key === Qt.Key_Escape) {
-                                            jsonService.clearExplorerSelection()
-                                            jsonService.clearSelection()
+                                            if (jsonService.searchQuery) outputSearch.resetSearch()
+                                            else {
+                                                jsonService.clearExplorerSelection()
+                                                jsonService.clearSelection()
+                                            }
                                             event.accepted = true
                                         }
                                     }
@@ -1568,6 +1690,7 @@ Item {
                                                                     contextSelection)
                                                     })
                                                 } else {
+                                                    files.currentIndex = fileCard.index
                                                     jsonService.selectExplorerEntry(
                                                         fileCard.index,
                                                         (mouse.modifiers & Qt.ControlModifier) !== 0,
@@ -1576,19 +1699,8 @@ Item {
                                             }
                                             onDoubleClicked: mouse => {
                                                 mouse.accepted = true
-                                                if (mouse.button !== Qt.LeftButton)
-                                                    return
-                                                if (fileCard.isFolder) {
-                                                    jsonService.openExplorerFolder(fileCard.path)
-                                                    return
-                                                }
-                                                jsonService.selectExplorerEntry(fileCard.index, false, false)
-                                                root.infoCardName = fileCard.displayName
-                                                root.infoCardDetail = fileCard.detailText.replace(/•/g, "/")
-                                                root.infoCardFolder = fileCard.folder
-                                                root.infoCardPath = fileCard.path
-                                                root.infoCardPreview = fileCard.previewUrl
-                                                jsonInfoPopup.open()
+                                                if (mouse.button === Qt.LeftButton)
+                                                    files.openEntry(fileCard.index)
                                             }
                                         }
                                     }
@@ -1651,8 +1763,8 @@ Item {
 
                             GlassPanel {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: Theme.px(root.compactHeight ? 68 : 80)
-                                visible: !root.compactHeight && (!root.wide || jsonService.explorerSelectionCount > 1 || (jsonService.explorerSelectionCount === 1 && !root.singleVinyl))
+                                Layout.preferredHeight: Theme.px(80)
+                                visible: !root.compactHeight && !root.wide
                                 soft: true
 
                                 ColumnLayout {
@@ -1968,23 +2080,13 @@ Item {
 
             GlassPanel {
                 Layout.fillWidth: true
-                Layout.preferredHeight: Theme.px(96)
+                Layout.preferredHeight: Theme.px(66)
                 soft: true
 
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: Theme.px(11)
                     spacing: Theme.px(4)
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: root.infoCardDetail
-                        color: Theme.text
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.px(11)
-                        font.weight: Font.DemiBold
-                        elide: Text.ElideRight
-                    }
 
                     Text {
                         Layout.fillWidth: true

@@ -230,9 +230,7 @@ class WorkspaceTools(QObject):
         if not path or not Path(path).is_file() or outputs is None:
             self.navigate("outputs")
             return
-        outputs.setNavigationConsumer("outputs")
-        outputs.setSource(category)
-        outputs.selectPath(path)
+        outputs.revealOutput(path, category)
         self.navigate("outputs")
 
     def _commands(self):
