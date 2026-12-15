@@ -36,6 +36,19 @@ Item {
             PreviewText { id: badge; anchors.centerIn: parent; textSize: 12; color: tile.artwork.supporter ? Theme.warning : Theme.text; text: tile.artwork.state !== "available" ? tile.artwork.state : [tile.artwork.supporter ? (tile.artwork.audience === "verified" ? tile.ui("Verified", "Verified 전용") : tile.ui("Supporter", "서포터")) : "", tile.artwork.kind === "livery" ? tile.ui("Livery", "리버리") : ""].filter(Boolean).join(" / ") }
         }
         PreviewTimedBadge { anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 9; artwork: tile.artwork; ui: tile.ui }
+        Rectangle {
+            objectName: "FeaturedReason:" + tile.artwork.id
+            visible: reason.text.length > 0
+            anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: Theme.px(8)
+            color: Theme.surfaceStrong; radius: Theme.corner(3)
+            width: reason.implicitWidth + Theme.px(14); height: Theme.px(23)
+            PreviewText {
+                id: reason; anchors.centerIn: parent; textSize: Theme.px(12); textWeight: Font.DemiBold
+                text: tile.artwork.featuredReason === "pinned" ? tile.ui("Pinned", "고정") :
+                      tile.artwork.featuredReason === "popular" ? tile.ui("Popular", "인기") :
+                      tile.artwork.featuredReason === "recent" ? tile.ui("Recent", "최신") : ""
+            }
+        }
         PreviewClassificationBadge {
             anchors.left: parent.left; anchors.bottom: parent.bottom
             anchors.leftMargin: Theme.px(8)

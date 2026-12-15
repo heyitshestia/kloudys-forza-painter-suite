@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QFileDialog
 
 from .community_client import CommunityApiError, build_query
 from .community_access import artwork_access, contribution_status, upload_access
-from .community_gallery_images import GalleryImages
+from .community_gallery_images import GalleryImages, ThumbnailCache
 from .community_preview_service import inspect_file, data_url
 from .community_preview_photos import read_photos
 from .community_tags import SUGGESTED_TAGS, MAX_TAGS, prepare_tags
@@ -61,6 +61,8 @@ class CommunityGalleryService(QObject):
     clockChanged = Signal()
     published = Signal()
     searchReset = Signal(str)
+    restoreScroll = Signal(float)
+    metadataSaved = Signal(str)
     renderChanged = Signal()
     renderOpened = Signal()
     renderClosed = Signal()
@@ -74,6 +76,7 @@ class CommunityGalleryService(QObject):
         self.root = community.paths.runtime_root / "community" / "gallery"
         self.root.mkdir(parents=True, exist_ok=True)
         self.images = GalleryImages()
+        self._thumbnails = ThumbnailCache(self.root / "thumbnails")
         self.images.events.requested.connect(self._request_image, Qt.QueuedConnection)
         self.artwork_model = DictListModel(["artwork"], self)
         self.creator_model = DictListModel(["artwork"], self)
@@ -89,6 +92,14 @@ class CommunityGalleryService(QObject):
         self._view_active = False
         self._view_generation = 0
         self._filters = dict(kind="All", game="All", category="All", classification="All", sort="Newest", search="", supporters=False, creator="")
+        self._defaults = self._filters.copy()
+        self._tabs, self._catalog_cache = {}, OrderedDict()
+        self._catalog_path, self._scroll, self._restore_id = "", 0.0, ""
+        self._restore_pages = 1
+        self._creator_popular = False
+        self._features = {}
+        self._metadata_error = ""
+        self._featured_reasons = {}
         self._scope, self._selected, self._creator = "Featured", {}, {}
         self._creator_name, self._page, self._creator_page = "", 0, 0
         self._more, self._creator_more = False, False
@@ -106,12 +117,14 @@ class CommunityGalleryService(QObject):
         self._total = 0
         community.gallery_managed = True
         community.changed.connect(self._account_changed)
-        community.catalogInvalidated.connect(self.refresh)
+        community.catalogInvalidated.connect(self._invalidate_catalog)
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
-        self._account_changed()
+        # A connected account can complete immediately. Don't race the initial
+        # Python callback with Qt constructing the page and its bindings.
+        QTimer.singleShot(0, self, self._account_changed)
 
     @Property(bool, constant=True)
     def live(self): return True
@@ -131,6 +144,19 @@ class CommunityGalleryService(QObject):
     def selected(self): return dict(self._selected)
     @Property("QVariantMap", notify=changed)
     def filters(self): return dict(self._filters)
+    @Property("QVariantMap", notify=changed)
+    def features(self): return dict(self._features)
+    @Property(str, notify=changed)
+    def metadataError(self): return self._metadata_error
+    @Property(bool, notify=changed)
+    def loadingCatalog(self): return self._catalog_loading
+    @Property(float, notify=changed)
+    def scrollOffset(self): return self._scroll
+
+    @Slot(float)
+    def rememberScroll(self, offset):
+        self._scroll = max(0.0, offset)
+
     @Property(str, notify=changed)
     def scope(self): return self._scope
     @Property(str, notify=changed)
@@ -254,13 +280,32 @@ class CommunityGalleryService(QObject):
         self._refresh_schedule()
         self.changed.emit()
 
+    def _invalidate_catalog(self):
+        self._catalog_cache.clear()
+        # Access changes signal invalidation before the account change notification.
+        if self._fingerprint and self._fingerprint[-1] == self.community.accessSnapshot():
+            self.refresh()
+
     def _account_changed(self):
+        if self._closed: return
         client = self.community.sessionClient()
-        fingerprint = (client.token, self.community.username, self.policyMode, self.policyReady, self.restrictedAccess)
+        config = getattr(self.community, "galleryConfiguration", lambda: {})()
+        self._features = config.get("gallery") or {}
+        if not self._features.get("discovery") and self._filters["sort"] in ("Trending", "Rising creators"):
+            self._filters["sort"] = "Newest"
+        fingerprint = (client.token, self.community.username, self.policyMode, self.policyReady,
+                       self.restrictedAccess, self.community.accessSnapshot())
         if fingerprint != self._fingerprint:
             identity_changed = self._fingerprint is None or fingerprint[:2] != self._fingerprint[:2]
             self._fingerprint = fingerprint
             self._epoch += 1
+            self._cancel_calls("catalog")
+            self._catalog_cache.clear()
+            self._tabs.clear()
+            self._catalog_path, self._scroll, self._restore_id = "", 0.0, ""
+            self._page, self._restore_pages = 0, 1
+            self._total, self._more, self._creator_more = 0, False, False
+            self._featured_reasons.clear()
             self._catalog_loading = self._creator_loading = False
             self._cancel_calls("creator")
             self._invalidate_images()
@@ -273,11 +318,14 @@ class CommunityGalleryService(QObject):
             self._selected, self._creator = {}, {}
             if identity_changed:
                 self._pending = None
+                self._ignored = []
+                self._metadata_error = ""
             self.artwork_model.replace([]); self.creator_model.replace([])
             if not self.authenticated and self._scope in ("Favorites", "Following", "My uploads"):
                 self._scope = "Browse"
-            self.refresh()
-            if self.authenticated:
+            if self.policyReady:
+                self.refresh()
+            if self.authenticated and self.policyReady:
                 self._call(lambda: client.json("profile/ignored", authenticated=True), self._set_ignored, quiet=True)
         self.changed.emit()
 
@@ -318,9 +366,11 @@ class CommunityGalleryService(QObject):
 
     def _path(self, page, creator=""):
         scopes = {"Featured": "featured", "Browse": "browse", "Timed Releases": "timed", "Livery": "browse", "Supporters": "browse", "Favorites": "favorites", "Following": "following", "My uploads": "mine"}
-        sorts = {"Newest": "new", "Top rated": "votes", "Most downloaded": "downloads", "Name": "name"}
+        sorts = {"Newest": "new", "Top rated": "votes", "Most downloaded": "downloads", "Name": "name",
+                 "Trending": "hot", "Rising creators": "rising"}
         filters = self._filters
-        values = dict(view="gallery", scope="browse" if creator else scopes[self._scope], sort="new" if creator else sorts[filters["sort"]],
+        creator_sort = "downloads" if creator and getattr(self, "_creator_popular", False) else "new"
+        values = dict(view="gallery", scope="browse" if creator else scopes[self._scope], sort=creator_sort if creator else sorts[filters["sort"]],
                       page=page, limit=48, creator=creator or filters["creator"])
         if not creator:
             values.update(search=filters["search"], kind="livery" if self._scope == "Livery" else filters["kind"], game=filters["game"], category=filters["category"],
@@ -335,15 +385,55 @@ class CommunityGalleryService(QObject):
     @Slot()
     def refresh(self):
         if self._closed: return
+        if not self.policyReady:
+            self.community.refreshAccount()
+            return
         self._cancel_calls("catalog")
-        self._invalidate_images("catalog")
         self._catalog_generation += 1
         generation = self._catalog_generation
         self._catalog_loading = True
         client = self.community.sessionClient()
         path = self._path(1)
-        self._call(lambda: client.json(path, authenticated=bool(client.token)),
-                   lambda value: self._apply_page(value, generation, False, False), scope="catalog")
+        switching = path != self._catalog_path
+        self._catalog_path = path
+        cached = self._catalog_cache.get(path) if switching else None
+        if cached and time.monotonic() - cached[0] > 120:
+            cached = None
+        pages = max(1, self._restore_pages if switching else self._page)
+        self._restore_pages = 1
+        # A failed refresh of the current list must not orphan its image URLs.
+        if switching: self._invalidate_images("catalog")
+        if cached:
+            pages = max(pages, cached[1]["page"])
+            self._apply_page(cached[1], generation, False, False, cached=True)
+        # Revalidate previously loaded pages together, so a warm tab never
+        # jumps back to page one as the background response arrives.
+        paths = [self._path(n) for n in range(1, pages + 1)]
+        def fetch():
+            items = []
+            for index, query in enumerate(paths, 1):
+                if self._closed or generation != self._catalog_generation: return None
+                result = client.json(query, authenticated=bool(client.token))
+                items.extend(result.get("items", []))
+                if index >= int(result.get("page_count", 1)): break
+            return dict(result, items=items)
+        def ready(value):
+            if generation != self._catalog_generation: return
+            if value is None:
+                self._catalog_loading = False
+                if switching and not cached:
+                    self._apply_page({"items": []}, generation, False, False, cached=True)
+                elif cached:
+                    self._notice("Showing cached results. Refresh to try again.", "저장된 결과입니다. 새로고침해 주세요.")
+                    self._error = True
+                return
+            if cached and value == cached[1]:
+                self._catalog_loading = False
+                self._catalog_cache[path] = (time.monotonic(), value)
+                return
+            if cached or not switching: self._invalidate_images("catalog")
+            self._apply_page(value, generation, False, False)
+        self._call(fetch, ready, quiet=bool(cached), scope="catalog")
 
     @Slot()
     def loadMore(self):
@@ -354,33 +444,61 @@ class CommunityGalleryService(QObject):
         self._call(lambda: client.json(path, authenticated=bool(client.token)),
                    lambda value: self._apply_page(value, generation, True, False), quiet=True, scope="catalog")
 
-    def _apply_page(self, value, generation, append, creator):
+    def _apply_page(self, value, generation, append, creator, cached=False):
         if generation != (self._creator_generation if creator else self._catalog_generation): return
-        if creator: self._creator_loading = False
-        else: self._catalog_loading = False
-        if value is None: return
+        if value is None:
+            if creator: self._creator_loading = False
+            else: self._catalog_loading = False
+            return
         rows = self._creator_rows if creator else self._rows
         model = self.creator_model if creator else self.artwork_model
-        if not append: rows.clear()
+        offset = self._scroll
+        if not append:
+            rows.clear()
+            if not creator: self._featured_reasons.clear()
+        if not creator and self._scope == "Featured":
+            self._featured_reasons.update({item["id"]: item.get("featured_reason", "") for item in value.get("items", [])})
         known = {row["id"] for row in rows}
-        new = [self._row(item, "creator" if creator else "catalog") for item in value.get("items", []) if item.get("id") not in known]
+        new = []
+        for item in value.get("items", []):
+            if item["id"] not in known:
+                new.append(self._row(item, "creator" if creator else "catalog"))
+                known.add(item["id"])
         rows.extend(new)
         if append: model.append_many([{"artwork": row} for row in new])
         else: model.replace([{"artwork": row} for row in rows])
         page, pages = int(value.get("page", 1)), int(value.get("page_count", 1))
         if creator:
             self._creator_page, self._creator_more = page, page < pages
+            self._creator_loading = False
             self._creator["artworkCount"] = int(value.get("total", len(rows)))
         else:
             self._page, self._more, self._total = page, page < pages, int(value.get("total", len(rows)))
+            if not cached:
+                self._catalog_loading = False
+                path = self._catalog_path
+                previous = self._catalog_cache.pop(path, None)
+                if page <= 6 and (not append or previous):
+                    combined = (previous[1]["items"] if append else []) + value.get("items", [])
+                    self._catalog_cache[path] = (time.monotonic(), dict(value, items=combined, page=page))
+                    while len(self._catalog_cache) > 10:
+                        self._catalog_cache.popitem(last=False)
             if not append:
-                ident = self._selected.get("id")
+                ident = self._restore_id or self._selected.get("id")
+                self._restore_id = ""
                 row = next((row for row in rows if row["id"] == ident), rows[0] if rows else {})
                 if row: self.select(row["id"])
                 else:
                     self._invalidate_images("selected")
                     self._selected = {}
                     self.closeRender()
+                self._scroll = offset
+                self.restoreScroll.emit(offset)
+        active = {r["id"] for r in self._rows + self._creator_rows}
+        active.add(self._selected.get("id"))
+        for ident in self._records.keys() - active:
+            self._records.pop(ident)
+            self._schedule_states.pop(ident, None)
 
     def _image_url(self, record, kind, path, digest="", scope="catalog"):
         if not path:
@@ -401,6 +519,8 @@ class CommunityGalleryService(QObject):
             creator=creator.get("username", ""), kind=record.get("kind", "vinyl"), car=record.get("car", ""),
             game=", ".join(record.get("games", [])), shapes=record.get("shape_count", 0), tags=record.get("tags", []),
             category=record.get("category", ""), classification=record.get("classification", "toolmade"),
+            updatedAt=record.get("updated_at", ""),
+            featuredReason=self._featured_reasons.get(ident, "") if scope == "catalog" else "",
             supporter=bool(record.get("supporter_only")), locked=locked, own=creator.get("username") == self.username,
             favorite=bool(record.get("favorited")), followed=bool(creator.get("followed")), score=record.get("vote_score", 0),
             vote=record.get("vote", 0), downloads=record.get("downloads", 0), license=record.get("license", ""),
@@ -459,13 +579,21 @@ class CommunityGalleryService(QObject):
         if not path: return
         client = self.community.sessionClient()
         snapshot = self.community.accessSnapshot()
+        record = self._records.get(ident, {})
+        cacheable = (kind == "thumbnail" and digest and record.get("status") == "published"
+                     and not any(record.get(k) for k in ("supporter_only", "starts_at", "ends_at")))
         def fetch():
-            raw, _ = client.binary(path, authenticated=bool(client.token), maximum=2 * 1024 * 1024)
+            raw = self._thumbnails.read(digest) if cacheable else None
+            from_disk = raw is not None
+            if not from_disk:
+                raw, _ = client.binary(path, authenticated=bool(client.token), maximum=2 * 1024 * 1024)
             if digest and hashlib.sha256(raw).hexdigest() != digest:
                 raise ValueError("The artwork image failed its integrity check.")
             image = QImage.fromData(raw)
             if image.isNull() or image.width() > 2048 or image.height() > 2048:
                 raise ValueError("The artwork image is invalid.")
+            if cacheable and not from_disk:
+                self._thumbnails.write(digest, raw)
             return image.scaled(640, 400, Qt.KeepAspectRatio, Qt.SmoothTransformation) if kind == "thumbnail" else image
         future = self._image_executor.submit(fetch)
         self._image_jobs[key] = (future, snapshot, self._view_generation)
@@ -531,21 +659,57 @@ class CommunityGalleryService(QObject):
     @Slot(str, str)
     def filter(self, key, value):
         if key == "scope":
+            if self._scope == value: return
+            if not self.claimsView or self._scope != "My uploads":
+                self._tabs[self._scope] = (self._filters.copy(), self._scroll, self._selected.get("id", ""), self._page)
             if value != "My uploads" and self.claimsView:
                 self.community.setClaimsView(False)
+            filters, self._scroll, self._restore_id, self._restore_pages = self._tabs.get(value, (self._defaults, 0.0, "", 1))
+            self._filters = filters.copy()
+            if not self._features.get("discovery") and self._filters["sort"] in ("Trending", "Rising creators"):
+                self._filters["sort"] = "Newest"
             if value == "Livery": self._filters["kind"] = "livery"
-            elif self._scope == "Livery": self._filters["kind"] = "All"
             if value == "Supporters": self._filters["supporters"] = True
-            elif self._scope == "Supporters": self._filters["supporters"] = False
             self._scope = value
+            self.searchReset.emit(self._filters["search"])
         elif key in self._filters:
+            if key == "sort" and value in ("Trending", "Rising creators") and (
+                    self._scope != "Browse" or not self._features.get("discovery")):
+                return
+            self._scroll, self._restore_id = 0.0, ""
             self._filters[key] = value
             if key == "kind" and self._scope == "Livery" and value != "livery": self._scope = "Browse"
         else: return
         self.refresh()
 
+    @Slot()
+    def clearFilters(self):
+        self._filters = dict(self._defaults, sort=self._filters["sort"], kind="livery" if self._scope == "Livery" else "All",
+                             supporters=self._scope == "Supporters")
+        self._scroll, self._restore_id = 0.0, ""
+        self.searchReset.emit("")
+        self.refresh()
+
+    @Slot(str)
+    def searchTag(self, tag):
+        if not self._features.get("structured_search"):
+            self.filter("search", tag)
+            return
+        token = f'#"{tag}"' if " " in tag else f"#{tag}"
+        query = self._filters["search"].strip()
+        padded = " " + query + " "
+        target = " " + token + " "
+        query = (padded.replace(target, " ") if target in padded else padded + token).strip()
+        if len(query.encode("utf-16-le")) > 200:
+            self._notice("Shorten the search before adding another tag.", "다른 태그를 추가하기 전에 검색어를 줄여 주세요.")
+            self._error = True
+            self.changed.emit()
+            return
+        self.filter("search", query)
+
     @Slot(bool)
     def filterSupporters(self, value):
+        self._scroll, self._restore_id = 0.0, ""
         self._filters["supporters"] = value
         if not value and self._scope == "Supporters": self._scope = "Browse"
         self.refresh()
@@ -553,6 +717,7 @@ class CommunityGalleryService(QObject):
     @Slot(str)
     def viewCreator(self, name):
         if self._closed: return
+        self._creator_popular = False
         self._cancel_calls("creator")
         self._invalidate_images("creator")
         self._creator_name = name
@@ -574,8 +739,30 @@ class CommunityGalleryService(QObject):
             self._creator = dict(username=name, creator=name, bio=creator.get("bio", ""), website=creator.get("website_url", ""),
                 followers=creator.get("followers", 0), followed=creator.get("followed", False),
                 ignored=creator.get("ignored", False), own=name == self.username, artworkCount=catalog.get("total", 0))
+            if "vinyl_count" in creator:
+                self._creator.update(vinylCount=creator["vinyl_count"], downloads=creator["downloads"],
+                                     topTitle=creator.get("top_title", ""), topDownloads=creator.get("top_downloads", 0))
             self._apply_page(catalog, generation, False, True)
         self._call(fetch, done, scope="creator")
+
+    @Slot()
+    def sortCreator(self):
+        if not self._creator_name or not self._creator: return
+        self._creator_popular = not self._creator_popular
+        self._cancel_calls("creator")
+        self._creator_generation += 1
+        generation = self._creator_generation
+        self._creator_loading = True
+        client = self.community.sessionClient()
+        path = self._path(1, self._creator_name)
+        def ready(result):
+            if not result:
+                self._creator_popular = not self._creator_popular
+            else:
+                self._creator["popular"] = self._creator_popular
+                self._invalidate_images("creator")
+            self._apply_page(result, generation, False, True)
+        self._call(lambda: client.json(path, authenticated=bool(client.token)), ready, scope="creator")
 
     @Slot()
     def loadMoreCreator(self):
@@ -594,12 +781,17 @@ class CommunityGalleryService(QObject):
 
     @Slot(str)
     def browseCreator(self, ident=""):
-        self._filters["creator"], self._scope = self._creator_name, "Browse"
+        self._filters, self._scope = dict(self._defaults, creator=self._creator_name), "Browse"
+        self._scroll, self._restore_id = 0.0, ident
+        self.searchReset.emit("")
         self.refresh()
 
     def _post(self, path, payload, callback):
         client = self.community.sessionClient()
-        self._call(lambda: client.json(path, "POST", payload, authenticated=True), callback)
+        def ready(result):
+            if result is not None: self._catalog_cache.clear()
+            callback(result)
+        self._call(lambda: client.json(path, "POST", payload, authenticated=True), ready)
 
     @Slot(int)
     def vote(self, value):
@@ -660,22 +852,50 @@ class CommunityGalleryService(QObject):
     def moderate(self, action):
         if action != "remove" or not self._selected.get("own"): return
         client, ident = self.community.sessionClient(), self._selected["id"]
-        self._call(lambda: client.json(f"artworks/{quote(ident)}", "DELETE", authenticated=True),
-                   lambda result: self.refresh() if result is not None else None)
+        def removed(result):
+            if result is not None:
+                self._catalog_cache.clear()
+                self.refresh()
+        self._call(lambda: client.json(f"artworks/{quote(ident)}", "DELETE", authenticated=True), removed)
 
     @Slot(str)
     def updateTags(self, text):
         if not self._selected.get('own'): return
-        tags = prepare_tags([], text)
-        if tags['error']:
-            self._message, self._error = tags['error'], True
+        self._edit(self._selected["id"], text, {})
+
+    @Slot(str, str, str, str, str)
+    def updateDetails(self, ident, version, text, category, description):
+        if not self._features.get("editable_metadata") or not version:
+            self._metadata_error = "Refresh and reopen your upload."
             self.changed.emit()
             return
-        ident, client = self._selected['id'], self.community.sessionClient()
+        self._edit(ident, text, dict(category=category, description=description, if_updated_at=version))
+
+    def _edit(self, ident, text, fields):
+        self._metadata_error = ""
+        if not self.authenticated or self._records.get(ident, {}).get("creator", {}).get("username") != self.username:
+            self._metadata_error = "Refresh and reopen your upload."
+            self.changed.emit()
+            return
+        tags = prepare_tags([], text)
+        if tags['error']:
+            self._metadata_error = tags['error']
+            self.changed.emit()
+            return
+        client = self.community.sessionClient()
+        fields["tags"] = tags["tags"]
         def ready(result):
-            if result is not None:
-                self._records[ident] = result['artwork']; self._update_views(ident)
-        self._call(lambda: client.json(f'artworks/{quote(ident)}', 'PATCH', {'tags': tags['tags']}, authenticated=True), ready)
+            if result is None:
+                self._metadata_error = self._message or "Refresh and reopen your upload."
+            else:
+                self._catalog_cache.clear()
+                self._records[ident] = result['artwork']
+                self._update_views(ident)
+                self.metadataSaved.emit(ident)
+                if self._filters["search"] or self._filters["category"] != "All" or self._catalog_loading:
+                    self.refresh()
+                self._notice("Upload details saved.", "업로드 정보가 저장되었습니다.")
+        self._call(lambda: client.json(f'artworks/{quote(ident)}', 'PATCH', fields, authenticated=True), ready)
 
     def _notice(self, english, korean): self._message = korean if self.language == "ko" else english
 
@@ -838,8 +1058,10 @@ class CommunityGalleryService(QObject):
         def ready(result):
             if result is None: return
             self._pending = None
+            self._catalog_cache.clear()
+            self._scroll, self._restore_id = 0.0, ""
             self._scope = 'My uploads'
-            self._filters.update(kind='All', game='All', category='All', classification='All', creator='', search='', supporters=False)
+            self._filters = self._defaults.copy()
             self.searchReset.emit("")
             if result.get('original_details_retained'):
                 self._notice('Your previous upload was restored with its original details and photos.', '이전 업로드를 원래의 설명과 사진으로 복구했습니다.')
@@ -878,6 +1100,7 @@ class CommunityGalleryService(QObject):
             return {'path': str(target.resolve()), 'title': record['title']}
         def done(result):
             if result is None: return
+            self._catalog_cache.clear()
             self.community.acceptGalleryDownload(result)
             if record.get('kind') == 'livery': self.liveryDownloaded.emit()
             self._notice('Downloaded to your library.', '라이브러리에 다운로드했습니다.')

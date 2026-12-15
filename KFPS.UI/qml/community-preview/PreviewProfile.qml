@@ -30,6 +30,11 @@ PreviewDialog {
                 id: info
                 width: infoScroll.availableWidth
                 spacing: Theme.px(10)
+                PreviewText {
+                    objectName: "CreatorTop"; visible: !!dialog.profile.topTitle && dialog.profile.topDownloads > 0
+                    Layout.fillWidth: true; maximumLineCount: 2; elide: Text.ElideRight
+                    text: dialog.ui("Most downloaded: ", "최다 다운로드: ") + (dialog.profile.topTitle || "") + " (" + (dialog.profile.topDownloads || 0) + ")"
+                }
                 PreviewText { text: dialog.profile.bio || dialog.ui("No bio yet.", "아직 자기소개가 없어요."); Layout.fillWidth: true }
                 PreviewButton {
                     visible: !!dialog.profile.website
@@ -40,15 +45,32 @@ PreviewDialog {
                 RowLayout {
                     Layout.fillWidth: true
                     PreviewText { text: (dialog.profile.followers || 0) + dialog.ui(" followers", "명 팔로워"); color: Theme.muted }
+                    PreviewText {
+                        objectName: "CreatorStats"; visible: dialog.profile.vinylCount !== undefined
+                        text: " / " + (dialog.profile.vinylCount || 0) + dialog.ui(" vinyls", "개 비닐") +
+                            " / " + (dialog.profile.downloads || 0) + dialog.ui(" downloads", "회 다운로드")
+                        color: Theme.muted
+                    }
                     Item { Layout.fillWidth: true }
                     PreviewButton { objectName: "ProfileFollow"; visible: !dialog.profile.own; enabled: preview.authenticated; text: dialog.profile.followed ? dialog.ui("Following", "팔로잉") : dialog.ui("Follow", "팔로우"); onClicked: preview.followCreator() }
                     PreviewButton { objectName: "ProfileEdit"; visible: !!dialog.profile.own; text: dialog.ui("Edit profile", "프로필 수정"); onClicked: { dialog.close(); dialog.editRequested() } }
-                    PreviewButton { objectName: "ProfileBrowse"; text: dialog.ui("View in browser", "목록에서 보기"); onClicked: { preview.browseCreator(""); dialog.close() } }
+                    PreviewButton { objectName: "ProfileBrowse"; text: dialog.ui("Browse artwork", "목록에서 보기"); onClicked: { preview.browseCreator(""); dialog.close() } }
                 }
             }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.divider }
-        PreviewText { text: dialog.ui("Artworks", "작품") + " (" + (dialog.profile.artworkCount || 0) + ")"; textWeight: Font.DemiBold }
+        RowLayout {
+            Layout.fillWidth: true
+            PreviewText { text: dialog.ui("Artworks", "작품") + " (" + (dialog.profile.artworkCount || 0) + ")"; textWeight: Font.DemiBold; Layout.fillWidth: true }
+            PreviewButton {
+                objectName: "CreatorPopular"
+                visible: typeof preview.sortCreator === "function" && dialog.profile.artworkCount > 1
+                text: dialog.ui("Most downloaded", "다운로드순")
+                selected: !!dialog.profile.popular
+                enabled: !preview.busy
+                onClicked: preview.sortCreator()
+            }
+        }
         Item {
             id: galleryFrame
             Layout.fillWidth: true
@@ -122,8 +144,10 @@ PreviewDialog {
                     PreviewText {
                         anchors.bottom: parent.bottom
                         width: parent.width
-                        text: tile.artwork.game || ""
+                        text: (tile.artwork.game || "") + " / " + (tile.artwork.downloads || 0) + dialog.ui(" downloads", "회 다운로드")
                         textSize: 12
+                        maximumLineCount: 1
+                        elide: Text.ElideRight
                         color: Theme.muted
                     }
                     MouseArea {

@@ -34,7 +34,7 @@ real service contract can be validated together.
 - D1-backed abuse throttles and strict request, field, JSON, shape, and PNG limits
 - R2 asset hashes, generated object keys, MIME hardening, and atomic database publication
 - Browser-based moderation, Featured-slot tracking, and VERSION-policy console at `/admin`
-- Owner tag editing and reclassification on re-upload after owner deletion; admin correction for active artwork
+- Owner description, category and tag editing; reclassification on re-upload after owner deletion; admin correction for active artwork
 
 ## Disposable End-to-End Test
 
@@ -84,12 +84,27 @@ tampering/expiry/account binding, and supporter-only catalog and asset isolation
 
 Updated clients explicitly declare `handmade` or `toolmade` and include a current
 KFPS client version. During rollout, the exact older request shape that lacks both
-fields remains accepted as Toolmade. Creators may change search tags later from
-**My uploads**. After deleting their vinyl, they may re-upload the identical design
+fields remains accepted as Toolmade. Creators can use **My uploads > Edit upload**
+to change the description, category and tags without replacing the file or
+publishing another revision. After deleting their vinyl, they may re-upload the identical design
 with either classification. This restores the existing artwork and records the
 old and new labels without creating extra contribution credit. Admin removals
 cannot be bypassed this way. Active artwork and revisions still require an
 operator correction from `/admin`; the action is written to moderation history.
+
+## Browse
+
+**Recently uploaded** lists the newest publications. **Trending** ranks downloads
+over the last 14 complete UTC days. **Rising creators** compares those days with
+the preceding 14 and shows one design per creator gaining downloads. Both apply
+the active filters first. Combine ordinary words, an exact handle and tags, e.g.
+`drift @Alex #red #"race team"`. Click tags in the inspector to add or remove them.
+Open a creator's name to see their stats and sort their gallery by downloads.
+
+The desktop gallery keeps separate tab filters, scroll offsets and selections
+in the current session. It rechecks warm results against the service. Only
+verified public, untimed thumbnail bytes are stored on disk, capped at 512
+files and 64 MiB. Full previews and account-specific results stay in memory.
 
 ## Featured
 

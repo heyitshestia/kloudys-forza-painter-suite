@@ -1,5 +1,13 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.17
+
+- Community should load quicker now. Switch tabs and come back and you'll be right where you left off, filters and all.
+- Want to see what's popular lately? Head to Browse and pick Trending or Rising creators. Featured also tells you why a vinyl's there.
+- You can now search by @creator and #tag at the same time. Click a tag to add it to your search, click it again to remove it.
+- Creator profiles show their most downloaded vinyl, total downloads and followers. You can sort their uploads by downloads too.
+- Got the description, category or tags wrong? Go to My uploads and hit Edit upload. No need to delete the vinyl and upload it again.
+
 ## 3.2.16
 
 - Looking for a car? "S660 Honda" now works just as well as "Honda S660" in My Cars. You can also search by livery name.

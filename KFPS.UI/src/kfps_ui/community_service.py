@@ -872,7 +872,9 @@ class CommunityService(QObject):
                     raise
         # Featured is public metadata, including thumbnails for curated supporter
         # artwork. Full supporter assets and downloads remain entitlement-protected.
-        catalog = client.json(self._catalog_path("featured"), authenticated=bool(client.token))
+        # The native gallery owns pagination, media and its own session cache.
+        catalog = None if getattr(self, "gallery_managed", False) else client.json(
+            self._catalog_path("featured"), authenticated=bool(client.token))
         return {"health": health, "config": config, "session": session, "expired": expired,
                 "catalog": catalog, "policy_header": client.policy_header}
 
@@ -2075,7 +2077,9 @@ class CommunityService(QObject):
                 self._client.token = ""
             self._apply_session(value.get("session") or {}, value.get("policy_header"))
             self._status = "Community library connected."
-            if self._scope == "featured":
+            if getattr(self, "gallery_managed", False):
+                self._clear_catalog()
+            elif self._scope == "featured":
                 self._apply_catalog(value.get("catalog") or {})
                 self._schedule_private_previews()
             else:

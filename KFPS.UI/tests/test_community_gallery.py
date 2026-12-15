@@ -16,7 +16,9 @@ from PySide6.QtGui import QImage
 def gallery_stub(**values):
     defaults = dict(policyMode="legacy_supporter", policyReady=True, restrictedAccess=False,
                     claimsEnabled=False, claimsView=False, authenticated=True, username="Viewer", changed=Mock(),
-                    _schedule_states={})
+                    _schedule_states={}, _tabs={}, _scroll=0.0, _features={}, _featured_reasons={},
+                    _defaults=dict(values.get("_filters", {}), kind="All", supporters=False),
+                    _selected={}, _page=1, searchReset=Mock())
     defaults.update(values)
     return SimpleNamespace(**defaults)
 

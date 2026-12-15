@@ -1,6 +1,7 @@
 """Local-only regressions for timed releases and obsolete gallery requests."""
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -169,6 +170,114 @@ class GallerySchedulingTests(unittest.TestCase):
             self.service._records[item["id"]] = item
             url = self.service._image_url(item, "thumbnail", item["thumbnail_url"])
             self.service._request_image(url.split("image://community-gallery/", 1)[1].split("?", 1)[0])
+
+    def test_tab_return_restores_results_before_refresh_and_keeps_newer_selection(self):
+        self.community.claimsView = False
+        self.client.items = [record("first"), record("last")]
+        self.service.filter("scope", "Browse")
+        self.service.filter("game", "FH5")
+        self.service.filter("search", "design")
+        self.settle()
+        self.service.select("last")
+        self.service.rememberScroll(370.0)
+        self.client.items = [record("separate")]
+        self.service.filter("scope", "Featured")
+        self.settle()
+        self.assertEqual(self.service.filters["game"], "All")
+        self.assertEqual(self.service.selected["id"], "separate")
+        self.client.items = [record("new"), record("first"), record("last")]
+        self.client.release_catalog.clear()
+        self.service.filter("scope", "Browse")
+        self.assertTrue(self.service.loadingCatalog)
+        self.assertEqual(self.service.totalCount, 2)
+        self.assertEqual(self.service.scrollOffset, 370.0)
+        self.assertEqual(self.service.filters["search"], "design")
+        self.assertEqual(self.service.filters["game"], "FH5")
+        self.assertEqual(self.service.selected["id"], "last")
+        self.service.select("first")
+        self.client.release_catalog.set()
+        self.settle()
+        self.assertEqual(self.service.selected["id"], "first")
+        self.assertEqual(self.service.totalCount, 3)
+        self.assertEqual(self.service.scrollOffset, 370.0)
+
+    def test_account_change_clears_previous_scopes_and_hidden_catalog(self):
+        self.load([record("private")])
+        self.service.filter("scope", "Favorites")
+        self.settle()
+        self.assertTrue(self.service._tabs)
+        self.client.release_catalog.clear()
+        self.client.items = [record("other")]
+        self.client.token = "account-b"
+        self.community.username = "Other"
+        self.community.changed.emit()
+        self.assertFalse(self.service._tabs)
+        self.assertFalse(self.service._catalog_cache)
+        self.assertFalse(self.service.selected)
+        self.assertFalse(self.service.rows)
+        self.client.release_catalog.set()
+        self.settle()
+        self.assertEqual(self.service.selected["id"], "other")
+
+    def test_feature_reasons_and_creator_order_do_not_change_browse_filters(self):
+        self.load([record("pin", featured_reason="pinned")])
+        self.client.items = [record("pin")]
+        self.service.viewCreator("Owner")
+        self.settle()
+        self.service.sortCreator()
+        self.settle()
+        self.assertIn("sort=downloads", self.catalog_calls()[-1])
+        self.assertTrue(self.service.creatorProfile["popular"])
+        self.service._update_views("pin")
+        self.assertEqual(self.service.rows[0]["featuredReason"], "pinned")
+        self.assertEqual(self.service._creator_rows[0]["featuredReason"], "")
+        self.assertEqual(self.service.filters["sort"], "Newest")
+
+    def test_older_worker_fallback_structured_tags_and_discovery(self):
+        self.service.filter("scope", "Browse")
+        self.service.filter("sort", "Trending")
+        self.assertEqual(self.service.filters["sort"], "Newest")
+        self.service.searchTag("one")
+        self.assertEqual(self.service.filters["search"], "one")
+        self.service._features = dict(structured_search=True, discovery=True)
+        self.service.filter("sort", "Rising creators")
+        self.service.searchTag("two words")
+        self.service.searchTag("three")
+        self.service.searchTag("two words")
+        self.settle()
+        self.assertEqual(self.service.filters["search"], "one #three")
+        self.assertIn("sort=rising", self.catalog_calls()[-1])
+        self.service.clearFilters()
+        self.settle()
+        self.assertEqual(self.service.filters["sort"], "Rising creators")
+        self.assertEqual(self.service.filters["search"], "")
+
+    def test_only_public_untimed_thumbnail_is_reused_and_corruption_recovers(self):
+        digest = hashlib.sha256(self.client.png).hexdigest()
+        def request(**fields):
+            self.load([record("art", thumbnail_sha256=digest, **fields)])
+            key = self.service.rows[0]["previewUrl"].split("image://community-gallery/")[1].split("?")[0]
+            self.service._request_image(key)
+            self.wait_for(lambda: not self.service._image_pending)
+            self.assertIn(key, self.service._image_ready)
+        request()
+        request()
+        self.assertEqual(len(self.client.images), 1)
+        path = self.service.root / "thumbnails" / (digest + ".thumb")
+        self.assertEqual(path.read_bytes(), self.client.png)
+        path.write_bytes(b"damaged")
+        request()
+        self.assertEqual(len(self.client.images), 2)
+        self.assertEqual(path.read_bytes(), self.client.png)
+        request(supporter_only=True)
+        request(starts_at=stamp(time.time()-60), ends_at=stamp(time.time()+3600))
+        self.assertEqual(len(self.client.images), 4)
+        cache = self.service._thumbnails
+        cache.maximum_files = 1
+        newer = solid_png("yellow")
+        cache.write(hashlib.sha256(newer).hexdigest(), newer)
+        self.assertFalse(path.exists())
+        self.assertIsNone(cache.read("../other"))
 
     def test_repeated_expired_claim_history_does_not_refresh_or_clear_selection(self):
         with patch("kfps_ui.community_gallery_service.time.time", return_value=2000):

@@ -64,7 +64,14 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 PreviewCreatorLink { objectName: "InspectorCreator"; creator: inspector.artwork.creator || ""; Layout.fillWidth: true; onClicked: inspector.creatorRequested(creator) }
-                PreviewButton { text: inspector.artwork.followed ? inspector.ui("Following", "팔로잉") : inspector.ui("Follow", "팔로우"); enabled: preview.authenticated && !inspector.artwork.own; onClicked: preview.toggle("follows") }
+                PreviewButton { visible: !inspector.artwork.own; text: inspector.artwork.followed ? inspector.ui("Following", "팔로잉") : inspector.ui("Follow", "팔로우"); enabled: preview.authenticated; onClicked: preview.toggle("follows") }
+                PreviewButton {
+                    objectName: "EditUpload"
+                    visible: typeof communityGalleryMode !== "undefined" && communityGalleryMode && !!inspector.artwork.own
+                    text: preview.features && preview.features.editable_metadata && inspector.artwork.updatedAt ? inspector.ui("Edit upload", "업로드 정보 수정") : inspector.ui("Edit tags", "태그 수정")
+                    enabled: inspector.artwork.state !== "expired" && inspector.artwork.state !== "removed"
+                    onClicked: inspector.tagsRequested()
+                }
             }
             PreviewText { text: inspector.artwork.sample ? inspector.ui("Visual sample", "미리보기 예시") : (inspector.artwork.game || "") + " / " + (inspector.artwork.kind === "livery" ? inspector.ui("Full livery", "전체 리버리") : String(inspector.artwork.shapes || 0) + inspector.ui(" shapes", "개 도형")) + " / " + (inspector.artwork.classification === "handmade" ? inspector.ui("Handmade", "수작업") : inspector.ui("Toolmade", "도구 제작")); textSize: 13; color: Theme.muted; Layout.fillWidth: true }
             PreviewText { visible: !!inspector.artwork.car; text: inspector.ui("Car: ", "차량: ") + (inspector.artwork.car || ""); Layout.fillWidth: true }
@@ -73,7 +80,12 @@ ColumnLayout {
                 Layout.fillWidth: true; spacing: 6
                 Repeater {
                     model: inspector.artwork.tags || []
-                    delegate: PreviewButton { required property string modelData; text: "#" + modelData; implicitHeight: 34; onClicked: preview.filter("search", modelData) }
+                    delegate: PreviewButton {
+                        required property string modelData
+                        objectName: "SearchTag:" + modelData
+                        text: "#" + modelData; implicitHeight: 34; width: Math.min(implicitWidth, parent.width)
+                        onClicked: typeof preview.searchTag === "function" ? preview.searchTag(modelData) : preview.filter("search", modelData)
+                    }
                 }
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.divider }
@@ -112,9 +124,9 @@ ColumnLayout {
                 }
                 PreviewButton { text: inspector.ui("Review claims", "확인 요청 검토"); enabled: preview.claimSelection.length > 0 || preview.claimResults.length > 0; onClicked: inspector.claimsRequested() }
             }
-            RowLayout {
+            Flow {
+                Layout.fillWidth: true; spacing: Theme.px(5)
                 visible: typeof communityGalleryMode !== "undefined" && communityGalleryMode && !!inspector.artwork.own
-                PreviewButton { text: inspector.ui("Edit tags", "태그 수정"); onClicked: inspector.tagsRequested() }
                 PreviewButton { text: inspector.ui("Upload revision", "수정본 업로드"); visible: inspector.artwork.kind === "vinyl" && !inspector.artwork.ends; onClicked: inspector.revisionRequested() }
             }
 

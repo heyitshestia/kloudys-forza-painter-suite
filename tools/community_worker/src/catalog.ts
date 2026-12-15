@@ -15,7 +15,7 @@ import { assertAvailable, AVAILABLE_SQL } from "./availability";
 import { artworkAccess, getAccessPolicy, getViewerAccess, requireAccessContract, requireRestrictedAccess, validateAudience } from './access_policy';
 import { contributionStatuses, revisionContributionStatements, settleStatement } from './contributions';
 import { vinylFingerprint } from './vinyl_fingerprint';
-import { downloadSubject, ensureFeaturedScores, FEATURED_ARTWORK_LIMIT, featuredSelection } from "./featured";
+import { discoverySelection, downloadSubject, ensureFeaturedScores, FEATURED_ARTWORK_LIMIT, featuredSelection } from "./featured";
 
 export { FEATURED_ARTWORK_LIMIT };
 
@@ -100,6 +100,7 @@ function artworkJson(row: Record<string, unknown>, user: SessionUser | null = nu
     status: String(row.status || "published"),
     rejection_reason: user && user.id === String(row.creator_id) ? String(row.rejection_reason || "") : "",
     featured: Boolean(row.featured),
+    ...(row.featured_reason ? { featured_reason: row.featured_reason } : {}),
     current_revision: integerValue(row.current_revision),
     content_sha256: String(row.content_hash || ""),
     preview_sha256: String(row.preview_hash || ""),
@@ -191,7 +192,7 @@ export async function handleListArtworks(request: Request, env: Env): Promise<Re
   const user = await optionalUser(request, env);
   const verifiedMode=getAccessPolicy(env).mode==='verified_v1';
   const gallery = url.searchParams.get('view') === 'gallery';
-  const search = (url.searchParams.get("search") || "").trim().slice(0, 100).toLocaleLowerCase("en-US");
+  let search = (url.searchParams.get("search") || "").trim().slice(0, 100);
   const category = url.searchParams.get("category") || "All";
   const game = url.searchParams.get("game") || "All";
   const creator = (url.searchParams.get("creator") || "").trim().toLocaleLowerCase("en-US");
@@ -207,7 +208,8 @@ export async function handleListArtworks(request: Request, env: Env): Promise<Re
     if (!verifiedMode) throw new HttpError(409,'verified_policy_disabled');
     requireAccessContract(request);
   }
-  const sort = scope === "featured" ? "featured" : requestedSort;
+  const discovery = gallery && scope === "browse" && ["hot", "rising"].includes(url.searchParams.get("sort") || "");
+  const sort = scope === "featured" ? "featured" : discovery ? url.searchParams.get("sort")! : requestedSort;
   const page = scope === "featured"
     ? 1
     : Math.max(1, Math.min(10000, Number.parseInt(url.searchParams.get("page") || "1", 10) || 1));
@@ -266,7 +268,17 @@ export async function handleListArtworks(request: Request, env: Env): Promise<Re
   } else if (scope === "browse" || !supporterActive) {
     conditions.push("a.supporter_only = 0");
   }
+  if (gallery && search) {
+    // Keep ordinary text in FTS; exact tags and handles are AND filters.
+    search = search.replace(/(?:^|\s)(?:@([\p{L}\p{N}_]{1,24})|#(?:"([^"]{1,24})"|([\p{L}\p{N}_.-]{1,24})))(?=\s|$)/gu,
+      (_match, handle, phrase, tag) => {
+        if (handle) conditions.push(`u.username_norm = ${bind(handle.toLocaleLowerCase("en-US"))}`);
+        else conditions.push(`EXISTS(SELECT 1 FROM json_each(a.tags_json) WHERE value = ${bind(phrase || tag)} COLLATE NOCASE)`);
+        return " ";
+      }).trim();
+  }
   if (search && (gallery || scope !== "featured")) {
+    search = search.toLocaleLowerCase("en-US");
     const fts = scope === "mine" ? "" : fullTextQuery(search);
     if (fts) {
       conditions.push(`a.id IN (SELECT artwork_id FROM artwork_search WHERE artwork_search MATCH ${bind(fts)})`);
@@ -292,26 +304,33 @@ export async function handleListArtworks(request: Request, env: Env): Promise<Re
     featured: "a.featured_pin DESC, a.published_at DESC, a.id DESC",
     trending: "((a.download_count + a.favorite_count * 4.0 + a.featured_pin * 20.0) / MAX(2.0, julianday('now') - julianday(a.published_at) + 2.0)) DESC, a.published_at DESC",
     new: "a.published_at DESC, a.id DESC",
-    downloads: "a.download_count DESC, a.favorite_count DESC, a.published_at DESC",
+    downloads: "a.download_count DESC, a.favorite_count DESC, a.published_at DESC, a.id DESC",
     favorites: "a.favorite_count DESC, a.download_count DESC, a.published_at DESC",
     name: "lower(a.title) ASC, a.id ASC",
   };
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const countParameters = parameters.slice();
   const featured = scope === "featured";
-  const selection = featured ? featuredSelection(where, bind(await ensureFeaturedScores(env))) : "";
+  const day = featured || discovery ? bind(await ensureFeaturedScores(env)) : "";
+  const selection = featured ? featuredSelection(where, day)
+    : discovery ? discoverySelection(where, day, sort === "rising") : "";
+  const countParameters = parameters.slice();
+  const join = featured ? "JOIN picks ON picks.id = a.id"
+    : discovery ? "JOIN discovery ON discovery.id = a.id" : where;
+  const ordering = featured ? "picks.priority, picks.downloads DESC, picks.accounts DESC, a.created_at DESC, a.id DESC"
+    : discovery ? "discovery.score DESC, discovery.secondary DESC, a.created_at DESC, a.id DESC" : orderBy[sort];
   const userToken = bind(user?.id || "");
   const limitToken = bind(limit);
   const offsetToken = bind((page - 1) * limit);
   const query = `
     ${selection}
     SELECT ${ARTWORK_COLUMNS},
+      ${featured ? "CASE picks.priority WHEN 0 THEN 'pinned' WHEN 1 THEN 'popular' ELSE 'recent' END AS featured_reason," : ""}
       (SELECT value FROM artwork_votes av WHERE av.artwork_id = a.id AND av.user_id = ${userToken}) AS user_vote,
       EXISTS(SELECT 1 FROM favorites f WHERE f.artwork_id = a.id AND f.user_id = ${userToken}) AS is_favorite,
       EXISTS(SELECT 1 FROM follows fw WHERE fw.creator_id = u.id AND fw.follower_id = ${userToken}) AS is_followed
     FROM artworks a JOIN users u ON u.id = a.creator_id
-    ${featured ? "JOIN picks ON picks.id = a.id" : where}
-    ORDER BY ${featured ? "picks.priority, picks.downloads DESC, picks.accounts DESC, a.created_at DESC, a.id DESC" : orderBy[sort]}
+    ${join}
+    ORDER BY ${ordering}
     LIMIT ${limitToken} OFFSET ${offsetToken}`;
   const result = await env.DB.prepare(query).bind(...parameters).all<Record<string, unknown>>();
 
@@ -320,8 +339,9 @@ export async function handleListArtworks(request: Request, env: Env): Promise<Re
     // Older clients filter this scope by the flag. Never persist automatic picks as pins.
     for (const row of result.results) row.featured = 1;
   } else {
-    const count = await env.DB.prepare(
-      `SELECT COUNT(*) AS total FROM artworks a JOIN users u ON u.id = a.creator_id ${where}`,
+    const count = await env.DB.prepare(discovery
+      ? `${selection} SELECT COUNT(*) AS total FROM discovery`
+      : `SELECT COUNT(*) AS total FROM artworks a JOIN users u ON u.id = a.creator_id ${where}`
     ).bind(...countParameters).first<{ total: number }>();
     total = integerValue(count?.total);
   }
@@ -354,50 +374,59 @@ export async function handleUpdateArtworkMetadata(request: Request, env: Env, id
   const user = await requireUser(request, env);
   await enforceRateLimit(env, user.id, "artwork_metadata", 30, 3600);
   const current = await env.DB.prepare(
-    `SELECT a.creator_id, a.status, a.current_revision, a.title, a.description,
-            r.manifest_json
-       FROM artworks a
-       JOIN artwork_revisions r
-         ON r.artwork_id = a.id AND r.revision = a.current_revision
-      WHERE a.id = ?1 AND a.status <> 'removed' LIMIT 1`,
+    `SELECT a.creator_id, a.current_revision, a.description, a.category, a.tags_json, a.updated_at,
+            a.ends_at, a.purged_at
+       FROM artworks a JOIN artwork_revisions r ON r.artwork_id = a.id AND r.revision = a.current_revision
+      WHERE a.id = ?1 AND a.status <> 'removed'`,
   ).bind(id).first<Record<string, unknown>>();
   if (!current) throw new HttpError(404, "artwork_not_found");
-  if (String(current.creator_id) !== user.id) throw new HttpError(403, "not_artwork_owner");
+  if (current.creator_id !== user.id) throw new HttpError(403, "not_artwork_owner");
+  assertAvailable(current, user, true);
 
   const value = await readJsonObject(request, 8192);
-  const allowed = new Set(["tags"]);
-  if (Object.keys(value).some((key) => !allowed.has(key))
-      || !Object.prototype.hasOwnProperty.call(value, "tags")) {
-    throw new HttpError(400, "invalid_metadata", "Only tags can be changed here.");
+  const fields = ["tags", "description", "category"];
+  if (!fields.some(key => key in value) ||
+      Object.keys(value).some(key => !fields.includes(key) && key !== "if_updated_at")) {
+    throw new HttpError(400, "invalid_metadata", "Only tags, category and description can be changed here.");
   }
-  const selectedTags = validateTags(value.tags);
-  const manifest = parseManifest(current.manifest_json);
-  manifest.tags = selectedTags;
-  const now = new Date().toISOString();
+  const tags = "tags" in value ? validateTags(value.tags) : parseList(current.tags_json);
+  const description = "description" in value ? plainText(value.description, "description", 800) : String(current.description);
+  const category = "category" in value ? plainText(value.category, "category", 40, true) : String(current.category);
+  if ("category" in value && !(CATEGORIES as readonly string[]).includes(category)) throw new HttpError(400, "invalid_category");
+  const conflict = () => new HttpError(409, "artwork_changed", "This upload has changed. Refresh and reopen its details.");
+  if ("if_updated_at" in value && value.if_updated_at !== current.updated_at) throw conflict();
 
-  await env.DB.batch([
+  // Only a successful compare-and-set creates the event authorizing this batch.
+  const event = crypto.randomUUID();
+  const accepted = "EXISTS (SELECT 1 FROM moderation_events WHERE id = ?2 AND artwork_id = ?1)";
+  // Even two edits in the same millisecond must get different concurrency tokens.
+  const now = new Date(Math.max(Date.now(), (Date.parse(String(current.updated_at)) || 0) + 1)).toISOString();
+  const [audit] = await env.DB.batch([
     env.DB.prepare(
-      `UPDATE artworks SET tags_json = ?3, updated_at = ?4
-        WHERE id = ?1 AND creator_id = ?2 AND status <> 'removed'`,
-    ).bind(id, user.id, JSON.stringify(selectedTags), now),
+      `INSERT INTO moderation_events(id, artwork_id, actor, action, note, created_at)
+       SELECT ?2, id, ?3, 'owner_metadata_updated', ?4, ?5 FROM artworks
+        WHERE id = ?1 AND creator_id = ?6 AND current_revision = ?7 AND updated_at = ?8
+          AND status <> 'removed' AND purged_at IS NULL AND (ends_at IS NULL OR ends_at > ?5)`,
+    ).bind(id, event, user.username, JSON.stringify({ tags, category, fields: fields.filter(key => key in value) }),
+           now, user.id, current.current_revision, current.updated_at),
     env.DB.prepare(
-      `UPDATE artwork_revisions SET manifest_json = ?3
-        WHERE artwork_id = ?1 AND revision = ?2
-          AND EXISTS(SELECT 1 FROM artworks a
-                      WHERE a.id = ?1 AND a.creator_id = ?4 AND a.status <> 'removed')`,
-    ).bind(id, integerValue(current.current_revision), JSON.stringify(manifest), user.id),
-    env.DB.prepare("DELETE FROM artwork_search WHERE artwork_id = ?1").bind(id),
+      `UPDATE artworks SET tags_json = ?3, description = ?4, category = ?5, updated_at = ?6
+        WHERE id = ?1 AND ${accepted}`,
+    ).bind(id, event, JSON.stringify(tags), description, category, now),
+    env.DB.prepare(
+      `UPDATE artwork_revisions SET manifest_json = json_set(manifest_json,
+          '$.tags', json(?3), '$.description', ?4, '$.category', ?5)
+        WHERE artwork_id = ?1 AND revision = ?6 AND ${accepted}`,
+    ).bind(id, event, JSON.stringify(tags), description, category, current.current_revision),
+    env.DB.prepare(`DELETE FROM artwork_search WHERE artwork_id = ?1 AND ${accepted}`).bind(id, event),
     env.DB.prepare(
       `INSERT INTO artwork_search(artwork_id, title, description, creator, tags)
        SELECT a.id, a.title, a.description, u.username, ?3
          FROM artworks a JOIN users u ON u.id = a.creator_id
-        WHERE a.id = ?1 AND a.creator_id = ?2 AND a.status = 'published'`,
-    ).bind(id, user.id, selectedTags.join(" ")),
-    env.DB.prepare(
-      `INSERT INTO moderation_events(id, artwork_id, actor, action, note, created_at)
-       VALUES (?1, ?2, ?3, 'owner_metadata_updated', ?4, ?5)`,
-    ).bind(crypto.randomUUID(), id, user.username, JSON.stringify({ tags: selectedTags }), now),
+        WHERE a.id = ?1 AND a.status = 'published' AND ${accepted}`,
+    ).bind(id, event, tags.join(" ")),
   ]);
+  if (!audit?.meta.changes) throw conflict();
 
   const row = await visibleArtwork(env, id, user,false,request,true);
   return jsonResponse({ artwork:(await serializeArtworks([row],request,env,user))[0] });
@@ -1028,11 +1057,20 @@ export async function handleCreator(request: Request, env: Env, username: string
   const supporterActive = getAccessPolicy(env).mode==='verified_v1' || hasActiveSupporter(viewer) ? 1 : 0;
   const normalized = username.toLocaleLowerCase("en-US");
   const row = await env.DB.prepare(
-    `SELECT u.id, u.username, u.bio, u.website_url, u.avatar_url, u.created_at,
-      (SELECT COUNT(*) FROM artworks WHERE creator_id = u.id AND status = 'published'
-         AND (supporter_only = 0 OR ?3 = 1)) AS artwork_count,
-      (SELECT COALESCE(SUM(download_count), 0) FROM artworks WHERE creator_id = u.id AND status = 'published'
-         AND (supporter_only = 0 OR ?3 = 1)) AS downloads,
+    `WITH visible AS MATERIALIZED (
+      SELECT a.id, a.title, a.kind, a.download_count, a.favorite_count, a.published_at
+        FROM users owner JOIN artworks a ON a.creator_id = owner.id
+       WHERE owner.username_norm = ?1 AND a.status = 'published' AND ${AVAILABLE_SQL}
+         AND (a.supporter_only = 0 OR ?3 = 1)
+         AND NOT EXISTS (SELECT 1 FROM ignored_users WHERE viewer_id = ?2 AND ignored_id = a.creator_id)
+    )
+    SELECT u.id, u.username, u.bio, u.website_url, u.avatar_url, u.created_at,
+      (SELECT COUNT(*) FROM visible) AS artwork_count,
+      (SELECT COUNT(*) FROM visible WHERE kind='vinyl') AS vinyl_count,
+      (SELECT COALESCE(SUM(download_count), 0) FROM visible) AS downloads,
+      (SELECT title FROM visible WHERE download_count > 0
+         ORDER BY download_count DESC, favorite_count DESC, published_at DESC, id DESC LIMIT 1) AS top_title,
+      (SELECT MAX(download_count) FROM visible) AS top_downloads,
       (SELECT COUNT(*) FROM follows WHERE creator_id = u.id) AS followers,
       EXISTS(SELECT 1 FROM follows WHERE creator_id = u.id AND follower_id = ?2) AS followed,
       EXISTS(SELECT 1 FROM ignored_users WHERE ignored_id = u.id AND viewer_id = ?2) AS ignored
@@ -1044,6 +1082,8 @@ export async function handleCreator(request: Request, env: Env, username: string
       username: String(row.username), bio: String(row.bio || ""), website_url: String(row.website_url || ""),
       avatar_url: String(row.avatar_url || ""), joined_at: String(row.created_at || ""),
       artwork_count: integerValue(row.artwork_count), downloads: integerValue(row.downloads),
+      vinyl_count: integerValue(row.vinyl_count), top_title: String(row.top_title || ""),
+      top_downloads: integerValue(row.top_downloads),
       followers: integerValue(row.followers), followed: Boolean(row.followed), ignored: Boolean(row.ignored),
       is_me: viewer?.id === String(row.id),
     },

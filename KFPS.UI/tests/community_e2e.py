@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 
 TEST_ROOT = Path(__file__).resolve().parent
@@ -29,6 +30,7 @@ from test_community import (
     write_design,
 )
 from kfps_ui.community_service import SCOPE_VALUES
+from kfps_ui.community_gallery_service import CommunityGalleryService
 
 
 API = os.environ.get("KFPS_COMMUNITY_API_URL", "http://127.0.0.1:8790/v1")
@@ -105,6 +107,54 @@ class CommunityWorkerEndToEndTests(unittest.TestCase):
             raise AssertionError(
                 f"Expected {expected_environment!r}, received {config.get('deployment_environment')!r}."
             )
+
+    def test_gallery_edit_filter_and_download_without_revision(self):
+        test_root = ROOT / "runtime" / "community-tests"
+        test_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=test_root) as temporary:
+            folder = Path(temporary)
+            source = folder / "GalleryFixture.json"
+            write_design(source, int(uuid.uuid4().hex[:8], 16))
+            service = create_service(folder, source)
+            gallery = CommunityGalleryService(ROOT, service, SimpleNamespace(communityLanguage="en"))
+
+            def settle():
+                self.assertTrue(wait_for(lambda: not gallery.busy and not gallery.loadingCatalog and not service.busy),
+                                gallery.status)
+
+            try:
+                username = connect_test_account(service, "Gallery")
+                settle()
+                self.assertTrue(gallery.features["editable_metadata"])
+                self.assertTrue(gallery.features["structured_search"])
+                gallery.inspectPath(str(source))
+                settle()
+                gallery.publish(dict(title="Gallery fixture", tags="before", classification="toolmade",
+                                     authorship="own", rights=True, compatibility=True))
+                settle()
+                self.assertEqual(gallery.scope, "My uploads", gallery.status)
+                item = gallery.selected
+                self.assertTrue(item["own"])
+                ident = item["id"]
+                original = gallery._records[ident]
+                gallery.updateDetails(ident, item["updatedAt"], "after, top speed", "Motorsport", "Osaka")
+                settle()
+                self.assertFalse(gallery.metadataError)
+                gallery.filter("scope", "Browse")
+                gallery.filter("classification", "toolmade")
+                gallery.filter("game", "FH6")
+                gallery.filter("search", f"Osaka @{username} #after")
+                gallery.searchTag("top speed")
+                settle()
+                self.assertEqual([row["id"] for row in gallery.rows], [ident])
+                self.assertEqual(gallery.selected["category"], "Motorsport")
+                updated = gallery._records[ident]
+                self.assertEqual(updated["current_revision"], original["current_revision"])
+                raw, _ = service.sessionClient().binary(updated["download_url"], authenticated=True)
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), original["content_sha256"])
+            finally:
+                gallery.close()
+                service.close()
 
     def test_complete_qt_client_workflow(self):
         test_root = ROOT / "runtime" / "community-tests"

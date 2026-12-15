@@ -1076,6 +1076,28 @@ describe("community worker", () => {
     expect((await (await jsonFetch("/v1/artworks?classification=handmade&search=aftertag")).json() as { total: number }).total).toBe(0);
     expect((await (await jsonFetch("/v1/artworks?search=beforetag")).json() as { total: number }).total).toBe(0);
 
+    const details = await jsonFetch(`/v1/artworks/${id}`, "PATCH", {
+      description: "Drifting in Osaka", category: "Motorsport", tags: ["tokyo drift", "race"],
+    }, owner);
+    expect(await details.json()).toMatchObject({artwork: {
+      id, description:"Drifting in Osaka", category:"Motorsport", current_revision: uploaded.artwork.current_revision,
+      content_sha256:uploaded.artwork.content_sha256,
+    }});
+    const query = "/v1/artworks?view=gallery&scope=browse&classification=toolmade&game=FH6&category=Motorsport&search=";
+    const search = async (q: string) => (await jsonFetch(query + encodeURIComponent(q))).json();
+    expect(await search('Osaka @MetadataOwner #"tokyo drift" #race')).toMatchObject({total:1});
+    expect(await search("Osaka @MetadataOther")).toMatchObject({total:0});
+    expect(await search("Osaka #drift")).toMatchObject({total:0});
+    expect((await jsonFetch(`/v1/artworks/${id}`, "PATCH", {category:"invalid"}, owner)).status).toBe(400);
+    expect((await jsonFetch(`/v1/artworks/${id}`, "PATCH", {description:"blocked"}, other)).status).toBe(403);
+    const version = (await env.DB.prepare("SELECT updated_at FROM artworks WHERE id=?1").bind(id).first<{updated_at:string}>())!.updated_at;
+    const edits = await Promise.all(["one", "two"].map(description =>
+      jsonFetch(`/v1/artworks/${id}`, "PATCH", {if_updated_at:version, description}, owner)));
+    expect(edits.map(r => r.status).sort()).toEqual([200,409]);
+    const revision = await env.DB.prepare("SELECT manifest_json FROM artwork_revisions WHERE artwork_id=?1 AND revision=1")
+      .bind(id).first<{manifest_json:string}>();
+    expect(JSON.parse(revision!.manifest_json)).toMatchObject({category:"Motorsport", tags:["tokyo drift", "race"]});
+
     const unsupported = await jsonFetch(`/v1/artworks/${id}`, "PATCH", {
       tags: ["aftertag"], classification: "handmade",
     }, owner);

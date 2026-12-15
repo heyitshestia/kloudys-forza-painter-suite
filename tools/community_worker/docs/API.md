@@ -41,6 +41,24 @@ the flag indicates a manual pin. Gallery Browse includes both pinned and automat
 picks. The admin actions `feature` and `unfeature` manage pins only, as do
 `status=featured` and `featured_count` in the admin queue.
 
+Featured items also include `featured_reason`: `pinned`, `popular`, or `recent`.
+Do not infer a reason from the legacy boolean. Apply migration 0018 before
+deploying the new Worker. Older clients may ignore the additional fields.
+
+In `GET /v1/config`, the gallery flags are additive:
+
+- `discovery`: `view=gallery&scope=browse` accepts `sort=hot` (non-owner downloads
+  over the last 14 complete UTC days) or `sort=rising` (positive change from the
+  previous 14 days, grouping filtered works by creator, one result per creator).
+  Existing `sort=new` remains publication order. The original `trending` sort is unchanged.
+- `structured_search`: in gallery searches, combine ordinary text with exact
+  `@username`, `#tag` and `#"multi word"` terms. Terms and filters intersect.
+- `editable_metadata`: enables the extended owner PATCH below.
+
+Creator profiles include public listing totals `vinyl_count`, `downloads`,
+`followers`, `top_title` and `top_downloads`. Download counts here are lifetime
+totals for currently visible publications, not discovery-window scores.
+
 ## Authentication And Profiles
 
 - `POST /v1/auth/github`
@@ -128,8 +146,11 @@ scheduled Worker synchronizes against the official repository's commit-pinned
 `VERSION` file, may raise but never automatically lower the floor, and retains the
 last verified value on failure. Classification is immutable to creators and must match
 the existing listing on revisions and owner restores. `PATCH /v1/artworks/{id}` is
-owner-only, accepts exactly `{"tags":[...]}`, and does not alter the JSON, hashes,
-revision number, or classification.
+owner-only, accepts one or more of `tags`, `description` (up to 800 characters)
+and `category`. Include the listing's `updated_at` as `if_updated_at` to reject
+stale changes with 409 `artwork_changed`. The old tags-only request still works.
+The listing, active manifest and search index change together. Design bytes,
+hashes, revision number, license, audience and classification are not editable here.
 
 `REQUIRE_MODERN_UPLOAD_CLIENT=0` is a temporary deployment bridge for the release
 that introduces these fields. In that mode only, a payload missing both new fields

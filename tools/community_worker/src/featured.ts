@@ -23,19 +23,21 @@ export async function ensureFeaturedScores(env: Env): Promise<number> {
   // identity mapping or changing the lifetime counters shown on artwork cards.
   const creators = await env.DB.prepare(
     `SELECT DISTINCT a.creator_id FROM download_events d JOIN artworks a ON a.id = d.artwork_id
-      WHERE d.day_bucket >= ?1 AND d.day_bucket < ?2 AND a.kind = 'vinyl'`,
+      WHERE d.day_bucket >= ?1 AND d.day_bucket < ?2`,
   ).bind(day - WINDOW_DAYS, day).all<{ creator_id: string }>();
   const owners = await Promise.all(creators.results.map(async ({ creator_id }) =>
     [creator_id, await downloadSubject(creator_id)] as const));
   await env.DB.batch([
     env.DB.prepare("DELETE FROM featured_scores WHERE day_bucket < ?1 OR day_bucket = ?2").bind(day - 1, day),
     env.DB.prepare(
-      `INSERT INTO featured_scores(day_bucket, artwork_id, downloads, accounts, uploaded_at)
-       SELECT ?1, d.artwork_id, COUNT(*), COUNT(DISTINCT d.subject_hash), a.created_at
+      `INSERT INTO featured_scores(day_bucket, artwork_id, downloads, accounts, uploaded_at, recent, previous)
+       SELECT ?1, d.artwork_id, COUNT(*), COUNT(DISTINCT d.subject_hash), a.created_at,
+              SUM(d.day_bucket >= ?1 - 14),
+              SUM(d.day_bucket >= ?1 - 28 AND d.day_bucket < ?1 - 14)
          FROM json_each(?2) owner
          JOIN artworks a ON a.creator_id = owner.key
          JOIN download_events d ON d.artwork_id = a.id
-        WHERE a.kind = 'vinyl' AND d.day_bucket >= ?3 AND d.day_bucket < ?1
+        WHERE d.day_bucket >= ?3 AND d.day_bucket < ?1
           AND d.subject_hash <> owner.value
         GROUP BY d.artwork_id`,
     ).bind(day, JSON.stringify(Object.fromEntries(owners)), day - WINDOW_DAYS),
@@ -46,6 +48,28 @@ export async function ensureFeaturedScores(env: Env): Promise<number> {
     ).bind(String(day), new Date(now).toISOString()),
   ]);
   return day;
+}
+
+// Apply visibility and the active gallery filters before grouping, including
+// designs that had downloads only in the previous fortnight.
+export function discoverySelection(where: string, dayToken: string, rising: boolean): string {
+  const candidates = `FROM featured_scores s CROSS JOIN artworks a ON a.id = s.artwork_id
+    JOIN users u ON u.id = a.creator_id
+    ${where} AND s.day_bucket = ${dayToken}`;
+  if (!rising) return `WITH discovery AS (
+    SELECT s.artwork_id AS id, s.recent AS score, s.downloads AS secondary
+      ${candidates} AND s.recent > 0
+  )`;
+  return `WITH candidates AS (
+    SELECT a.id, SUM(s.recent - s.previous) OVER by_creator AS score,
+           SUM(s.recent) OVER by_creator AS secondary,
+           ROW_NUMBER() OVER (PARTITION BY a.creator_id ORDER BY s.recent DESC,
+             s.downloads DESC, a.created_at DESC, a.id DESC) AS position
+      ${candidates}
+    WINDOW by_creator AS (PARTITION BY a.creator_id)
+  ), discovery AS (
+    SELECT id, score, secondary FROM candidates WHERE position = 1 AND score > 0
+  )`;
 }
 
 // Each list walks its own ordered index up to the number of open slots.

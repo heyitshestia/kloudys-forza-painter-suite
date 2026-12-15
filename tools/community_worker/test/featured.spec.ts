@@ -10,7 +10,7 @@ const stamp = (age: number) => new Date((today - age) * DAY).toISOString();
 const galleryPath = "scope=featured&view=gallery&sort=new&limit=48&page=1";
 
 type Page = {
-  items: Array<{ id: string; featured: boolean; downloads: number }>;
+  items: Array<{ id: string; featured: boolean; downloads: number; featured_reason?: string }>;
   page: number; page_count: number; total: number;
 };
 
@@ -69,6 +69,51 @@ beforeEach(async () => {
 });
 
 describe("Featured vinyls", () => {
+  it("reports actual selection reasons without labelling regular Browse results", async () => {
+    await env.DB.batch([artwork("pin", 90), artwork("winner", 40), artwork("fresh", 0)]);
+    await downloads("winner", 4);
+    await pin("pin", true);
+    expect((await catalog()).items.map(a => [a.id, a.featured_reason])).toEqual([
+      ["pin", "pinned"], ["winner", "popular"], ["fresh", "recent"],
+    ]);
+    expect((await catalog("view=gallery&scope=browse&sort=new")).items.every(a => !a.featured_reason)).toBe(true);
+  });
+
+  it("ranks completed fortnights, filters before grouping, and paginates distinct creators", async () => {
+    await env.DB.batch([artwork("first", 40), artwork("second", 41), artwork("earlier", 44),
+      artwork("growing", 20, "other"), artwork("flat", 31, "viewer"), artwork("hidden", 30)]);
+    await env.DB.prepare("UPDATE artworks SET status='removed' WHERE id='hidden'").run();
+    await env.DB.prepare("UPDATE artworks SET category='Logos' WHERE id='second'").run();
+    await downloads("first", 5, 14);
+    await downloads("second", 2);
+    await downloads("earlier", 6, 15);
+    await downloads("growing", 3);
+    await downloads("flat", 2);
+    await downloads("flat", 2, 28);
+    await downloads("hidden", 12);
+    await downloads("flat", 7, 0);
+    await downloads("flat", 1, 2, "viewer");
+    const browse = "scope=browse&view=gallery&sort=";
+    expect(await ids(browse+"hot")).toEqual(["first","growing","flat","second"]);
+    expect(await ids(browse+"rising")).toEqual(["growing","first"]);
+    expect(await ids(browse+"rising&category=Logos")).toEqual(["second"]);
+    expect(await ids(browse+"rising&game=FH5")).toEqual([]);
+    expect(await catalog(browse+"rising&limit=1&page=2")).toMatchObject({
+      items: [{id:"first"}], total: 2, page_count: 2,
+    });
+  });
+
+  it("excludes unavailable uploads from creator counts, total downloads and the top title", async () => {
+    await env.DB.batch([artwork("best", 3), artwork("other", 2), artwork("deleted", 1)]);
+    await env.DB.prepare("UPDATE artworks SET download_count=5 WHERE id='best'").run();
+    await env.DB.prepare("UPDATE artworks SET kind='livery', download_count=2 WHERE id='other'").run();
+    await env.DB.prepare("UPDATE artworks SET status='removed', download_count=999 WHERE id='deleted'").run();
+    const res = await SELF.fetch("https://community.test/v1/creators/Artist");
+    expect(await res.json()).toMatchObject({creator:{
+      vinyl_count:1, artwork_count:2, downloads:7, top_title:"best", top_downloads:5,
+    }});
+  });
+
   it.each([800, 6000])("bounds daily gallery reads with %i artwork candidates", async count => {
     await env.DB.prepare(
       `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
