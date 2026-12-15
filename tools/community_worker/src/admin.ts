@@ -69,7 +69,7 @@ export async function handleAdminQueue(request: Request, env: Env): Promise<Resp
   const conditions: string[] = [];
   if (status === "featured") {
     conditions.push("a.status = 'published'");
-    conditions.push("a.featured = 1");
+    conditions.push("a.featured_pin = 1");
   } else if (status !== "all") {
     const token = bind(status);
     conditions.push(`(a.status = ${token} OR EXISTS(
@@ -97,7 +97,7 @@ export async function handleAdminQueue(request: Request, env: Env): Promise<Resp
   ).bind(...parameters).first<{ total: number }>();
   const total = Number(count?.total || 0);
   const featuredCount = Number((await env.DB.prepare(
-    "SELECT COUNT(*) AS total FROM artworks WHERE status = 'published' AND featured = 1",
+    "SELECT COUNT(*) AS total FROM artworks WHERE status = 'published' AND featured_pin = 1",
   ).first<{ total: number }>())?.total || 0);
   const pageCount = Math.max(1, Math.ceil(total / limit));
   const page = Math.min(requestedPage, pageCount);
@@ -105,7 +105,7 @@ export async function handleAdminQueue(request: Request, env: Env): Promise<Resp
   const rows = await env.DB.prepare(
     `SELECT a.id, a.title, a.description, a.category, a.classification, a.supporter_only, a.tags_json, a.games_json, a.shape_count, a.uses_masks,
             a.group_count, a.source_schema, a.schema_known, a.status, a.rejection_reason,
-            a.featured, a.current_revision,
+            a.featured_pin AS featured, a.current_revision,
             a.content_hash, a.preview_hash, a.download_count, a.favorite_count,
             a.report_count, a.created_at, a.updated_at, a.published_at,
             u.username, u.provider_login,
@@ -379,7 +379,7 @@ export async function handleAdminModerate(request: Request, env: Env): Promise<R
     throw new HttpError(400, "invalid_action");
   }
   const artwork = await env.DB.prepare(
-    "SELECT id, creator_id, status, current_revision, classification, featured FROM artworks WHERE id = ?1 LIMIT 1",
+    "SELECT id, creator_id, status, current_revision, classification, featured_pin AS featured FROM artworks WHERE id = ?1 LIMIT 1",
   ).bind(artworkId).first<{
     id: string;
     creator_id: string;
@@ -399,20 +399,20 @@ export async function handleAdminModerate(request: Request, env: Env): Promise<R
     if (artwork.status !== "published") throw new HttpError(409, "artwork_not_published");
     if (action === "feature" && !Boolean(artwork.featured)) {
       const featured = await env.DB.prepare(
-        `UPDATE artworks SET featured = 1, updated_at = ?2
-          WHERE id = ?1 AND status = 'published' AND featured = 0
-            AND (SELECT COUNT(*) FROM artworks WHERE status = 'published' AND featured = 1) < ?3
+        `UPDATE artworks SET featured_pin = 1, updated_at = ?2
+          WHERE id = ?1 AND status = 'published' AND featured_pin = 0
+            AND (SELECT COUNT(*) FROM artworks WHERE status = 'published' AND featured_pin = 1) < ?3
           RETURNING id`,
       ).bind(artworkId, now, FEATURED_ARTWORK_LIMIT).first<{ id: string }>();
       if (!featured) {
         throw new HttpError(
           409,
           "featured_slots_full",
-          `All ${FEATURED_ARTWORK_LIMIT} featured slots are occupied. Unfeature one artwork before adding another.`,
+          `All ${FEATURED_ARTWORK_LIMIT} slots are pinned. Unpin an artwork first.`,
         );
       }
     } else if (action === "unfeature") {
-      await env.DB.prepare("UPDATE artworks SET featured = 0, updated_at = ?2 WHERE id = ?1")
+      await env.DB.prepare("UPDATE artworks SET featured_pin = 0, updated_at = ?2 WHERE id = ?1")
         .bind(artworkId, now).run();
     }
   } else if (action === "classify_handmade" || action === "classify_toolmade") {
@@ -429,7 +429,7 @@ export async function handleAdminModerate(request: Request, env: Env): Promise<R
     auditCommitted = true;
   } else if (action === "remove") {
     await env.DB.batch([
-      env.DB.prepare("UPDATE artworks SET status = 'removed', featured = 0, updated_at = ?2 WHERE id = ?1").bind(artworkId, now),
+      env.DB.prepare("UPDATE artworks SET status = 'removed', featured = 0, featured_pin = 0, updated_at = ?2 WHERE id = ?1").bind(artworkId, now),
       env.DB.prepare("UPDATE artwork_revisions SET status = 'removed' WHERE artwork_id = ?1").bind(artworkId),
       env.DB.prepare("DELETE FROM artwork_search WHERE artwork_id = ?1").bind(artworkId),
       auditStatement,
@@ -508,7 +508,7 @@ export async function handleAdminModerate(request: Request, env: Env): Promise<R
 
   if (!auditCommitted) await auditStatement.run();
   const featuredCount = Number((await env.DB.prepare(
-    "SELECT COUNT(*) AS total FROM artworks WHERE status = 'published' AND featured = 1",
+    "SELECT COUNT(*) AS total FROM artworks WHERE status = 'published' AND featured_pin = 1",
   ).first<{ total: number }>())?.total || 0);
   return jsonResponse({
     artwork_id: artworkId,
@@ -608,7 +608,7 @@ button{cursor:pointer}button:hover{border-color:#ff71b3}button:disabled{cursor:d
 <main class="wrap">
 <nav class="tabs" id="view-tabs">
   <button data-mode="pending" onclick="setQueueMode('pending')">Pending</button>
-  <button data-mode="featured" id="featured-tab" onclick="setQueueMode('featured')">Featured -/8</button>
+  <button data-mode="featured" id="featured-tab" onclick="setQueueMode('featured')">Pinned -/8</button>
   <button data-mode="published" onclick="setQueueMode('published')">Published</button>
   <button data-mode="rejected" onclick="setQueueMode('rejected')">Rejected</button>
   <button data-mode="removed" onclick="setQueueMode('removed')">Removed</button>
@@ -715,13 +715,13 @@ async function loadQueue(){
     if(generation!==loadGeneration)return;
     const featuredCount=Number(data.featured_count||0);
     const featuredLimit=Number(data.featured_limit||8);
-    featuredTab.textContent='Featured '+featuredCount+'/'+featuredLimit;
-    featuredTab.title=featuredCount>=featuredLimit?'All featured slots are occupied. Unfeature one artwork to add another.':(featuredLimit-featuredCount)+' featured slot'+(featuredLimit-featuredCount===1?'':'s')+' available.';
+    featuredTab.textContent='Pinned '+featuredCount+'/'+featuredLimit;
+    featuredTab.title=featuredCount>=featuredLimit?'All Featured slots are pinned. Unpin one to restore automatic picks.':'Featured fills unpinned slots with popular and recent vinyls.';
     featuredTab.classList.toggle('slots-full',featuredCount>=featuredLimit);
     page=Number(data.page||1);pageCount=Number(data.page_count||1);
     const start=Number(data.total)?(page-1)*Number(data.page_size)+1:0;
     const end=Math.min(Number(data.total||0),page*Number(data.page_size||0));
-    summary.textContent=(mode==='featured'?featuredCount+' of '+featuredLimit+' featured slots filled | ':'')+Number(data.total||0)+' artwork'+(Number(data.total)===1?'':'s')+' matched'+(start?' | showing '+start+'-'+end:'');
+    summary.textContent=(mode==='featured'?'Featured: '+featuredCount+' pinned, '+(featuredLimit-featuredCount)+' automatic | ':'')+Number(data.total||0)+' artwork'+(Number(data.total)===1?'':'s')+' matched'+(start?' | showing '+start+'-'+end:'');
     content.innerHTML='';
     for(const item of data.items){
       const reports=Number(item.report_count||0);
@@ -744,7 +744,7 @@ async function loadQueue(){
         if(state==='revoked')actionButton(actions,'Restore credit','',()=>creditModerate(item,'credit_restore'));
       }
       if(item.latest_revision_status==='pending'){actionButton(actions,'Approve','primary',()=>moderate(item,'approve'));actionButton(actions,'Reject','',()=>moderate(item,'reject'))}
-      if(item.status==='published')actionButton(actions,item.featured?'Unfeature':'Feature','',()=>moderate(item,item.featured?'unfeature':'feature'),!item.featured&&featuredCount>=featuredLimit,!item.featured&&featuredCount>=featuredLimit?'All '+featuredLimit+' featured slots are occupied.':'');
+      if(item.status==='published')actionButton(actions,item.featured?'Unpin':'Pin to Featured','',()=>moderate(item,item.featured?'unfeature':'feature'),!item.featured&&featuredCount>=featuredLimit,!item.featured&&featuredCount>=featuredLimit?'All '+featuredLimit+' slots are pinned.':'');
       actionButton(actions,item.classification==='handmade'?'Set Toolmade':'Set Handmade','',()=>moderate(item,item.classification==='handmade'?'classify_toolmade':'classify_handmade'));
       if(reports)actionButton(actions,'Review reports','danger',()=>loadReports());
       if(item.status!=='removed')actionButton(actions,'Remove','danger',()=>moderate(item,'remove'));

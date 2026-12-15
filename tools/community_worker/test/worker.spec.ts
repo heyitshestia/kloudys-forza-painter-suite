@@ -319,7 +319,7 @@ describe('integrated gallery', () => {
   it('keeps featured entries discoverable in the new browse without changing the old browse', async () => {
     const token = await account('x', 'GalleryTester');
     const id = await published(token);
-    await env.DB.prepare('UPDATE artworks SET featured = 1 WHERE id = ?1').bind(id).run();
+    await env.DB.prepare('UPDATE artworks SET featured_pin = 1 WHERE id = ?1').bind(id).run();
     const old = await (await jsonFetch('/v1/artworks?scope=browse')).json() as any;
     const gallery = await (await jsonFetch('/v1/artworks?scope=browse&view=gallery')).json() as any;
     expect(old.items).toHaveLength(0);
@@ -895,7 +895,7 @@ describe("community worker", () => {
     await jsonFetch("/v1/artworks", "POST", uploadBody(717), regular);
     const path = `/v1/artworks/${artwork.id}`;
     for (const featured of [0, 1]) {
-      await env.DB.prepare("UPDATE artworks SET featured = ?2 WHERE id = ?1").bind(artwork.id, featured).run();
+      await env.DB.prepare("UPDATE artworks SET featured_pin = ?2 WHERE id = ?1").bind(artwork.id, featured).run();
       for (const token of ["", regular, supporter]) {
         const catalog = await jsonFetch("/v1/artworks?view=gallery&scope=browse&supporters=1", "GET", undefined, token);
         expect(catalog.status).toBe(200);
@@ -977,7 +977,7 @@ describe("community worker", () => {
     const clone = (id: string, title: string, contentHash: string, isFeatured: number) => env.DB.prepare(
       `INSERT INTO artworks(
         id, creator_id, title, description, category, tags_json, games_json, license,
-        schema_version, shape_count, group_count, status, rejection_reason, featured,
+        schema_version, shape_count, group_count, status, rejection_reason, featured_pin,
         current_revision, content_hash, preview_hash, download_count, favorite_count,
         report_count, created_at, updated_at, published_at, thumbnail_hash,
         source_schema, schema_known, classification, supporter_only, uses_masks
@@ -1549,7 +1549,7 @@ describe("community worker", () => {
       };
       expect(catalog.total).toBe(0);
     }
-    await env.DB.prepare("UPDATE artworks SET featured = 1 WHERE id = ?1").bind(upload.artwork.id).run();
+    await env.DB.prepare("UPDATE artworks SET featured_pin = 1 WHERE id = ?1").bind(upload.artwork.id).run();
     expect((await (await jsonFetch(
       "/v1/artworks?scope=featured", "GET", undefined, viewerToken,
     )).json() as { total: number }).total).toBe(0);

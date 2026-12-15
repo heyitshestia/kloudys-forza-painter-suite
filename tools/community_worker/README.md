@@ -15,7 +15,7 @@ real service contract can be validated together.
 ## Included Features
 
 - Anonymous browsing, search, categories, game filters, previews, and pagination
-- A dedicated eight-slot Featured gallery, with an admin-enforced slot cap
+- Eight Featured slots: six popular vinyls and two recent picks, with optional admin pins
 - Trending, newest, download, favorite, and alphabetical sorting for the main catalog
 - GitHub identity exchange plus local test authentication
 - Unique, case-insensitive, one-time community usernames with exact double confirmation
@@ -91,11 +91,24 @@ old and new labels without creating extra contribution credit. Admin removals
 cannot be bypassed this way. Active artwork and revisions still require an
 operator correction from `/admin`; the action is written to moderation history.
 
-Featured supporter artwork exposes only its compact catalog thumbnail to visitors so
-the curated gallery can be previewed. Its full preview, artwork detail route, and JSON
-download remain restricted to a signed-in account with verified supporter access.
-Featured artwork is removed from ordinary discovery lists while remaining available
-in owner and favorite management views.
+## Featured
+
+The Worker ranks vinyls by downloads over the last 30 complete UTC days. It counts
+one download per account, artwork and day, excluding the creator. Ties favor more
+distinct downloaders, then newer uploads. Two places go to the newest remaining
+vinyls. When there aren't six downloaded candidates, newer uploads fill the gaps.
+The desktop gallery keeps these designs in Browse. Restricted thumbnails can appear
+in Featured without granting access to full previews or downloads.
+
+Use **Pin to Featured** in the admin queue to reserve a slot. Pins take priority
+over popular picks, then recent picks. **Unpin** returns the slot to automatic
+selection; the same design may still qualify. The **Pinned** tab counts only
+manual pins. Eight pins pause automatic selection.
+
+Apply Community migration `0017_featured_vinyls.sql` before deploying this Worker.
+It preserves the former curated flags for rollback without turning them into pins.
+The scheduled job or first Featured request populates the daily scores from
+existing events. No desktop update, backfill script or new binding is needed.
 
 ## Preview Maintenance
 

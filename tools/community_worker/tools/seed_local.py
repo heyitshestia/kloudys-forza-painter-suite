@@ -147,10 +147,9 @@ def main() -> int:
             "category": categories[index % len(categories)],
             "classification": "handmade" if index % 2 == 0 else "toolmade",
             "tags": ["artificial", "test", f"set-{index % 4 + 1}"],
-            "games": games[index % len(games)],
             "license": "kfps-community-share-v1",
             "confirm_rights": True,
-            "design": design(index),
+            "design": {**design(index), "games": games[index % len(games)]},
             "preview_base64": base64.b64encode(preview_png(index)).decode("ascii"),
             "thumbnail_base64": base64.b64encode(preview_png(index)).decode("ascii"),
         }

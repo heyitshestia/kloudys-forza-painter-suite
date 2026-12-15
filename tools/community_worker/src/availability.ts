@@ -47,7 +47,7 @@ export async function purgeExpiredArtwork(env: Env): Promise<{ purged: number; f
         env.DB.prepare("DELETE FROM artwork_search WHERE artwork_id = ?1").bind(row.id),
         env.DB.prepare("UPDATE artwork_revisions SET status = 'removed' WHERE artwork_id = ?1").bind(row.id),
         env.DB.prepare("DELETE FROM artwork_photos WHERE artwork_id = ?1").bind(row.id),
-        env.DB.prepare("UPDATE artworks SET status = 'removed', featured = 0, purged_at = ?2 WHERE id = ?1 AND ends_at <= ?2").bind(row.id, now),
+        env.DB.prepare("UPDATE artworks SET status = 'removed', featured = 0, featured_pin = 0, purged_at = ?2 WHERE id = ?1 AND ends_at <= ?2").bind(row.id, now),
         env.DB.prepare(`INSERT INTO moderation_events(id, artwork_id, actor, action, note, created_at)
           VALUES (?1, ?2, 'system', 'expired_purged', 'Scheduled files and media deleted.', ?3)`)
           .bind(crypto.randomUUID(), row.id, now),

@@ -43,6 +43,7 @@ import { effectiveMinimumUploadVersion, getVersionPolicy, publicVersionPolicy, s
 import { handleClearSupporter, handleVerifySupporter } from "./supporter";
 import { handlePhoto, handleVote } from './gallery';
 import { purgeExpiredArtwork } from './availability';
+import { ensureFeaturedScores } from "./featured";
 import { handleLiveryUpload, MAX_LIVERY_BYTES } from './livery_upload';
 import { getAccessPolicy } from './access_policy';
 import { handleVinylClaims } from './contribution_actions';
@@ -212,6 +213,7 @@ export default {
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(purgeExpiredArtwork(env));
+    ctx.waitUntil(ensureFeaturedScores(env));
     ctx.waitUntil(cleanupActivity(env));
     const now = new Date().toISOString();
     const oldWindow = Math.floor(Date.now() / 1000) - 48 * 60 * 60;

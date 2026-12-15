@@ -6,7 +6,6 @@ import {
   plainText,
   readJsonObject,
   requireUser,
-  sha256Hex,
 } from "./security";
 import type { ArtworkClassification, Env, SessionUser, ValidatedUpload } from "./types";
 import { CATEGORIES, GAMES, validateClassification, validateTags, validateUpload } from "./validation";
@@ -16,11 +15,13 @@ import { assertAvailable, AVAILABLE_SQL } from "./availability";
 import { artworkAccess, getAccessPolicy, getViewerAccess, requireAccessContract, requireRestrictedAccess, validateAudience } from './access_policy';
 import { contributionStatuses, revisionContributionStatements, settleStatement } from './contributions';
 import { vinylFingerprint } from './vinyl_fingerprint';
+import { downloadSubject, ensureFeaturedScores, FEATURED_ARTWORK_LIMIT, featuredSelection } from "./featured";
+
+export { FEATURED_ARTWORK_LIMIT };
 
 const MAX_UPLOAD_BODY = 34 * 1024 * 1024;
 export const NEW_ARTWORK_UPLOAD_LIMIT = 50;
 export const NEW_ARTWORK_UPLOAD_WINDOW_SECONDS = 30 * 60;
-export const FEATURED_ARTWORK_LIMIT = 8;
 const SORTS = new Set(["featured", "trending", "new", "downloads", "favorites", "name", "votes"]);
 const SCOPES = new Set(["featured", "browse", "supporters", "verified", "mine", "favorites", "following", "timed"]);
 const SCHEMA_LABELS: Record<string, string> = {
@@ -126,7 +127,7 @@ const ARTWORK_COLUMNS = `
   a.id, a.creator_id, a.title, a.description, a.category, a.classification, a.supporter_only, a.tags_json, a.games_json,
   a.license, a.schema_version, a.shape_count, a.group_count, a.uses_masks, a.source_schema, a.schema_known,
   a.status, a.rejection_reason,
-  a.featured, a.current_revision, a.content_hash, a.preview_hash, a.thumbnail_hash,
+  a.featured_pin AS featured, a.current_revision, a.content_hash, a.preview_hash, a.thumbnail_hash,
   a.download_count, a.favorite_count, a.created_at,
   a.updated_at, a.published_at, a.kind, a.car, a.starts_at, a.ends_at, a.purged_at, a.vote_score, a.photo_count,
   (SELECT ap.sha256 FROM artwork_photos ap WHERE ap.artwork_id = a.id AND ap.position = 0) AS first_photo_hash,
@@ -248,10 +249,8 @@ export async function handleListArtworks(request: Request, env: Env): Promise<Re
        WHERE iu.viewer_id = ${bind(user.id)} AND iu.ignored_id = a.creator_id
     )`);
   }
-  if (scope === "featured") {
-    conditions.push("a.featured = 1");
-  } else if (!gallery && (scope === "browse" || scope === "supporters" || scope === "following")) {
-    conditions.push("a.featured = 0");
+  if (!gallery && (scope === "browse" || scope === "supporters" || scope === "following")) {
+    conditions.push("a.featured_pin = 0");
   }
   if (scope === "favorites") {
     conditions.push(`EXISTS(SELECT 1 FROM favorites sf WHERE sf.artwork_id = a.id AND sf.user_id = ${bind(user?.id || "")})`);
@@ -290,33 +289,42 @@ export async function handleListArtworks(request: Request, env: Env): Promise<Re
 
   const orderBy: Record<string, string> = {
     votes: "a.vote_score DESC, a.published_at DESC, a.id DESC",
-    featured: "a.featured DESC, a.published_at DESC, a.id DESC",
-    trending: "((a.download_count + a.favorite_count * 4.0 + a.featured * 20.0) / MAX(2.0, julianday('now') - julianday(a.published_at) + 2.0)) DESC, a.published_at DESC",
+    featured: "a.featured_pin DESC, a.published_at DESC, a.id DESC",
+    trending: "((a.download_count + a.favorite_count * 4.0 + a.featured_pin * 20.0) / MAX(2.0, julianday('now') - julianday(a.published_at) + 2.0)) DESC, a.published_at DESC",
     new: "a.published_at DESC, a.id DESC",
     downloads: "a.download_count DESC, a.favorite_count DESC, a.published_at DESC",
     favorites: "a.favorite_count DESC, a.download_count DESC, a.published_at DESC",
     name: "lower(a.title) ASC, a.id ASC",
   };
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const countParameters = parameters.slice();
+  const featured = scope === "featured";
+  const selection = featured ? featuredSelection(where, bind(await ensureFeaturedScores(env))) : "";
   const userToken = bind(user?.id || "");
   const limitToken = bind(limit);
   const offsetToken = bind((page - 1) * limit);
   const query = `
+    ${selection}
     SELECT ${ARTWORK_COLUMNS},
       (SELECT value FROM artwork_votes av WHERE av.artwork_id = a.id AND av.user_id = ${userToken}) AS user_vote,
       EXISTS(SELECT 1 FROM favorites f WHERE f.artwork_id = a.id AND f.user_id = ${userToken}) AS is_favorite,
       EXISTS(SELECT 1 FROM follows fw WHERE fw.creator_id = u.id AND fw.follower_id = ${userToken}) AS is_followed
     FROM artworks a JOIN users u ON u.id = a.creator_id
-    ${where}
-    ORDER BY ${orderBy[sort]}
+    ${featured ? "JOIN picks ON picks.id = a.id" : where}
+    ORDER BY ${featured ? "picks.priority, picks.downloads DESC, picks.accounts DESC, a.created_at DESC, a.id DESC" : orderBy[sort]}
     LIMIT ${limitToken} OFFSET ${offsetToken}`;
   const result = await env.DB.prepare(query).bind(...parameters).all<Record<string, unknown>>();
 
-  const countParameters = parameters.slice(0, parameters.length - 3);
-  const count = await env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM artworks a JOIN users u ON u.id = a.creator_id ${where}`,
-  ).bind(...countParameters).first<{ total: number }>();
-  const total = integerValue(count?.total);
+  let total = result.results.length;
+  if (featured) {
+    // Older clients filter this scope by the flag. Never persist automatic picks as pins.
+    for (const row of result.results) row.featured = 1;
+  } else {
+    const count = await env.DB.prepare(
+      `SELECT COUNT(*) AS total FROM artworks a JOIN users u ON u.id = a.creator_id ${where}`,
+    ).bind(...countParameters).first<{ total: number }>();
+    total = integerValue(count?.total);
+  }
   return jsonResponse({
     items: await serializeArtworks(result.results || [],request,env,user),
     page,
@@ -589,7 +597,7 @@ async function restoreOwnerRemovedArtwork(
       ),
       env.DB.prepare(
         `UPDATE artworks
-            SET status = ?6, rejection_reason = '', featured = 0, current_revision = ?4,
+            SET status = ?6, rejection_reason = '', featured = 0, featured_pin = 0, current_revision = ?4,
                 title = ?7, description = ?8, category = ?9,
                 tags_json = ?10, games_json = ?11, source_schema = ?12, schema_known = ?13,
                 license = ?14, shape_count = ?15, group_count = ?16, uses_masks = ?21,
@@ -866,7 +874,7 @@ export async function handleCreateRevision(
 }
 
 async function recordDownload(env: Env, id: string, user: SessionUser): Promise<void> {
-  const subjectHash = await sha256Hex(`user:${user.id}`);
+  const subjectHash = await downloadSubject(user.id);
   const dayBucket = Math.floor(Date.now() / 86_400_000);
   const inserted = await env.DB.prepare(
     `INSERT OR IGNORE INTO download_events(artwork_id, subject_hash, day_bucket, created_at)
@@ -1075,7 +1083,7 @@ export async function handleRemoveArtwork(request: Request, env: Env, id: string
        RETURNING id`,
     ).bind(eventId, id, user.username, now, user.id),
     env.DB.prepare(
-      `UPDATE artworks SET status = 'removed', featured = 0, updated_at = ?3
+      `UPDATE artworks SET status = 'removed', featured = 0, featured_pin = 0, updated_at = ?3
         WHERE id = ?1 AND creator_id = ?2
           AND EXISTS(SELECT 1 FROM moderation_events WHERE id = ?4)`,
     ).bind(id, user.id, now, eventId),

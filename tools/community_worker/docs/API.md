@@ -24,6 +24,23 @@ classification filter. Anonymous and ordinary `scope=browse` responses exclude
 supporter-only metadata. `scope=supporters` requires both a Community session and
 a current supporter verification.
 
+### Featured gallery
+
+`GET /v1/artworks?view=gallery&scope=featured` returns at most eight visible
+items on one page. The Worker overrides sort, limit and page. Existing gallery
+filters and ignored creators apply before selection. Manual pins take precedence;
+otherwise six places go to the vinyls with the most downloads in the previous
+30 complete UTC days, followed by the two newest remaining vinyls. A tie favors
+more distinct downloaders, then newer upload time, then descending artwork ID.
+Creator downloads do not count toward ranking. The two recent slots, pins and
+availability are evaluated on each request, not cached per viewer.
+
+The `downloads` field remains the lifetime total. Featured responses mark all
+returned items `featured: true`, including for legacy clients. Outside that scope
+the flag indicates a manual pin. Gallery Browse includes both pinned and automatic
+picks. The admin actions `feature` and `unfeature` manage pins only, as do
+`status=featured` and `featured_count` in the admin queue.
+
 ## Authentication And Profiles
 
 - `POST /v1/auth/github`
