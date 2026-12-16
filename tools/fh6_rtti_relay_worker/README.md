@@ -6,8 +6,8 @@ It does not share a database, secret, route, or runtime dependency with supporte
 
 Anyone can contribute to the exact-build community channel from the in-app
 wizard. This channel uses separate expiring rows, not helper identities or
-registry writes. Apply migrations 0004 and 0005 before switching on the new
-desktop client. Review public route rate limits before deployment. See
+registry writes. Apply migrations through 0006, then deploy the Worker before
+switching on the new desktop client. Review public route rate limits before deployment. See
 [Build coordination](BUILD_PROTOCOL.md) for the trust and rollout boundaries.
 
 ## Trusted publisher security model

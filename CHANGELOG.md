@@ -1,5 +1,11 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.19
+
+- FH6 updated? You shouldn't have to do the six steps every time. KFPS will check if the previous calibration still works for your Steam or Xbox version first.
+- If it still works, just carry on importing or exporting. If it doesn't, you can recalibrate and share the fix with everyone on your version.
+- Windows blocking the check? KFPS will tell you now instead of making it look like the calibration is out of date.
+
 ## 3.2.18
 
 - Getting a "username or password is incorrect" error when importing into FH6? KFPS was tripping over drives it couldn't access, even if your saves were somewhere else. It'll skip those drives now.

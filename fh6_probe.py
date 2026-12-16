@@ -1207,18 +1207,21 @@ def find_first_pattern_in_typed_regions(pid, patterns, region_type):
     return None, None
 
 
-def locate_calibrated_clivery_group_rtti(pid, profile, calibrated_profiles=None):
+def locate_calibrated_clivery_group_rtti(pid, profile, calibrated_profiles=None, *, trial=False):
     if getattr(profile, "key", "") != "fh6":
         return None
     module_base = get_base_address(pid)
     module_size = read_pe_image_size(pid, module_base)
+    if trial and (not module_size or not calibrated_profiles or len(calibrated_profiles) != 1):
+        raise ValueError("Incomplete compatibility check")
     profiles = calibrated_profiles if calibrated_profiles is not None else load_shared_rtti_profiles()
-    record_locator_diagnostic(
-        "rtti_profile",
-        module_size=module_size,
-        profile_count=len(profiles),
-        matched=False,
-    )
+    if not trial:
+        record_locator_diagnostic(
+            "rtti_profile",
+            module_size=module_size,
+            profile_count=len(profiles),
+            matched=False,
+        )
     for candidate in profiles:
         try:
             expected_module_size = int(candidate["module_size"])
@@ -1226,13 +1229,22 @@ def locate_calibrated_clivery_group_rtti(pid, profile, calibrated_profiles=None)
             vtable_offsets = [int(offset) for offset in candidate["vtable_offsets"]]
             update_code = str(candidate["update_code"]).encode("ascii", "strict").strip()
         except (KeyError, TypeError, ValueError, UnicodeEncodeError):
+            if trial:
+                raise
             continue
         if expected_module_size != module_size:
+            if trial:
+                raise ValueError("Game changed during compatibility check")
             continue
         descriptor_address = module_base + descriptor_offset
         try:
-            found_code = read_process_memory(pid, descriptor_address + 0x10, len(update_code)).rstrip(b"\x00 ")
+            raw_code = read_process_memory(pid, descriptor_address + 0x10, len(update_code))
+            if trial and (len(raw_code) != len(update_code) or not raw_code.strip(b"\x00 ")):
+                raise OSError("Incomplete compatibility read")
+            found_code = raw_code.rstrip(b"\x00 ")
         except Exception:
+            if trial:
+                raise
             continue
         if not found_code or found_code != update_code.rstrip(b"\x00 "):
             continue
@@ -1242,10 +1254,18 @@ def locate_calibrated_clivery_group_rtti(pid, profile, calibrated_profiles=None)
             vtable = module_base + offset
             try:
                 locator = read_u64(pid, vtable - 8)
+                if trial and not locator:
+                    raise OSError("Incomplete compatibility read")
+                if trial and not module_base <= locator <= module_end - 0x18:
+                    continue
                 signature = read_u32(pid, locator)
                 type_descriptor_offset = read_u32(pid, locator + 0xC)
                 self_offset = read_u32(pid, locator + 0x14)
+                if trial and None in (signature, type_descriptor_offset, self_offset):
+                    raise OSError("Incomplete compatibility read")
             except Exception:
+                if trial:
+                    raise
                 continue
             if not module_base <= locator < module_end:
                 continue
@@ -1256,6 +1276,8 @@ def locate_calibrated_clivery_group_rtti(pid, profile, calibrated_profiles=None)
             valid_vtables.append(vtable)
         if not valid_vtables:
             continue
+        if trial:
+            return {"matched": True}
         source = str(candidate.get("_registry_source") or "profile")
         record_locator_diagnostic(
             "rtti_profile",
@@ -1277,7 +1299,8 @@ def locate_calibrated_clivery_group_rtti(pid, profile, calibrated_profiles=None)
             "profile_id": candidate.get("profile_id"),
             "update_code": update_code.decode("ascii", "replace"),
         }
-    print("No shared FH6 locator profile matched this game build; trying fallback locator.", flush=True)
+    if not trial:
+        print("No shared FH6 locator profile matched this game build; trying fallback locator.", flush=True)
     return None
 
 

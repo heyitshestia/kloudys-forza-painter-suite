@@ -39,7 +39,7 @@ Every status 200 has `{protocol:1, build, state}` with the full identity:
 | `community` | `profile_id`, `profile_sha256`, `profile` | One untrusted candidate for this exact key. Require normalized bytes, digest, full six-step evidence and ordinary live validation. Never merge into the registry. |
 | `ambiguous` | none | No unique binding; do not select a profile. The database enforces one binding per key. |
 | `in_progress` | `expires_at` | Another operation holds this build; wait and recheck. |
-| `unknown` | none | No published match or active lease. This is not a grant. |
+| `unknown` | optional `trial` for opted-in clients | No published match or active lease. This is not a grant. |
 
 Only approved status responses have an ETag. To establish **current approval**,
 revalidate the exact tuple with `If-None-Match`; a status 304 applies only to
@@ -57,6 +57,36 @@ encoding is `json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_a
 Use the wire profile, without filling, discarding or transforming fields.
 Different stores may independently bind the same ID and digest. A unique
 version/size in the registry (or matching the digest alone) is never proof.
+
+### Checking a previous calibration locally (migration 0006)
+
+For live transfers only, clients may send `X-KFPS-Local-Trial: 1` on status.
+Exact records and active reservations take precedence. Only an otherwise
+unknown build can receive `trial: {build, profile, profile_id, profile_sha256}`.
+Older clients still receive the original status without this field.
+
+Select the newest strictly older published revision for the same game,
+storefront, identity kind (package or executable), architecture and schema.
+Compare version components numerically. At equal versions prefer enrolled
+bindings to unexpired community results. Conflicting revisions at equal
+priority return `ambiguous`, not a guess. No candidate at all leaves the
+first-time calibration invitation available.
+
+Verify the source identity, digest and full six-step evidence before testing
+the candidate read-only against the unchanged running game. A match is for
+this transfer only. Keep the original revision separate; do not publish,
+renew, create an offline receipt, or skip ordinary transfer validation.
+Two conclusive mismatches on the same build mark the source digest locally
+for this target and offer calibration. Incomplete or denied reads, changed
+requests, connection errors and cancellations are not mismatches.
+
+Recheck on acceptance. Only then may a community `acquire` include the
+optional `stale_profile_sha256` of the failed revision. The relay checks it
+against the offered source and records it on the **new** build's owned slot.
+It stays with a submitted result; releasing or expiring the slot removes its
+effect. This is advisory, never a global revocation or proof of failure on
+another PC. A declined invitation sends no write. Neither the local note nor
+the shared flag can substitute for a fresh local check.
 
 ### Last-known use during an outage
 
@@ -175,7 +205,7 @@ contribution writes to helpers, trusted profiles, submissions or the GitHub
 outbox. A community result becomes outage-cache eligible only after a normal
 local transfer completes successfully.
 
-Apply 0004 and 0005 before deploying this Worker, and deploy the Worker before
+Apply migrations through 0006 before deploying this Worker, and deploy the Worker before
 the desktop. The old service lacks the versioned status route. Check the
 public ingress rate limits first: the capacity bounds are not proof of
 authenticity or per-user throttling. The service validates structure and cannot

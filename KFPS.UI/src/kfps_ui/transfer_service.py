@@ -320,6 +320,12 @@ class TransferService(QObject):
             raise _ChangedRequest
         if cancelled.is_set():
             raise ValueError("Cancelled")
+
+        def recheck():
+            pending.verify()
+            if cancelled.is_set() or running_build(pending.target, cancelled) != build or cancelled.is_set():
+                raise _ChangedRequest
+
         # Retry only the read-only approval lookup. Never replay a transfer,
         # calibration, or a request rejected by the server.
         retried = None
@@ -333,9 +339,7 @@ class TransferService(QObject):
                 if isinstance(exc, TemporaryOutage) and retried is None and not (headers and headers.get("Retry-After")):
                     if cancelled.wait(0.75):
                         raise _ChangedRequest
-                    pending.verify()
-                    if running_build(pending.target, cancelled) != build or cancelled.is_set():
-                        raise _ChangedRequest
+                    recheck()
                     retried = problem
                     continue
                 if isinstance(exc, ApprovalIssue):
@@ -343,10 +347,14 @@ class TransferService(QObject):
                 else:
                     state = "cached_offline" if self._approval.has_exact_cache(build) else "unavailable"
                 return build, state, "", retried, problem
-        if state in ("approved", "community", "last_known", "unknown", "in_progress"):
-            if cancelled.is_set() or running_build(pending.target, cancelled) != build:
-                raise _ChangedRequest
-            pending.verify()
+        if state == "trial":
+            try:
+                state = self._approval.try_previous(build, pending.target.pid, cancelled, recheck)
+            except ApprovalIssue as exc:
+                endpoint = "cache" if exc.state == "storage" else "trial"
+                return build, "unavailable", "", retried, ApprovalDiagnostic(endpoint, exc.state)
+        elif state in ("approved", "community", "last_known", "unknown", "in_progress"):
+            recheck()
         return build, state, self._approval.pin, retried, None
 
     def _tick_gate(self):
@@ -386,18 +394,21 @@ class TransferService(QObject):
         if retried:
             self._trace("lookup", "retry", diagnostic=retried)
         self._trace("lookup", state, diagnostic=problem)
-        if (state in ("approved", "community", "last_known") and pin) or (state == "unknown" and self._gate == "handoff_check"):
+        missing = state in ("unknown", "stale")
+        if (state in ("approved", "community", "last_known", "compatible") and pin) or (missing and self._gate == "handoff_check"):
             pending = self._pending_transfer
             if not self._request_unchanged():
                 return
-            if state == "unknown":
+            if missing:
                 self._begin_calibration()
                 return
             if self._gate in ("handoff_check", "admin_recheck"):
                 admin_return = self._gate == "admin_recheck"
                 self._gate = "resume_choice"
                 self._status = "Calibration available" if admin_return else "Calibration not started"
-                self._gate_message("An exact transfer profile is available. Resume the original transfer or cancel.")
+                detail = ("The previous calibration now matches your game." if state == "compatible"
+                          else "An exact transfer profile is available.")
+                self._gate_message(detail + " Resume the original transfer or cancel.")
                 return
             self._reset_gate()
             self._community_job = state == "community"
@@ -406,6 +417,8 @@ class TransferService(QObject):
                 status += " (relay unavailable; recent exact cached approval)"
             if state == "community":
                 status += " (checking community calibration)"
+            if state == "compatible":
+                status += " (previous calibration verified locally)"
             args = list(pending.args)
             if pending.source:
                 args[args.index("--json") + 1] = str(pending.source_stamp[0])
@@ -440,7 +453,9 @@ class TransferService(QObject):
             self._gate = "missing"
             self._status = "Calibration needed"
             store = "Steam" if self._build.storefront == "steam" else "Xbox PC"
-            self._gate_message(f"Run a six-step calibration for FH6 {self._build.game_build} ({store})? "
+            reason = ("The previous calibration no longer matches this build. " if state == "stale"
+                      else "There is no calibration to check yet. ")
+            self._gate_message(reason + f"Run a six-step calibration for FH6 {self._build.game_build} ({store})? "
                                "KFPS shares the result automatically, not your artwork. "
                                "If administrator access is required, Windows may show a UAC prompt.")
 
@@ -555,6 +570,8 @@ class TransferService(QObject):
         self._status = "Checking FH6 and publication access..."
         results = None if self._calibration_only else self.paths.runtime_root / "fh6-rtti" / "calibration-results"
         self._guide = Calibration(self._pending_transfer, self._build, self._cancel_check, results)
+        if self._approval is not None:
+            self._guide.rejected = self._approval.rejected
         self._check = self._checks.submit(self._guide.run)
         self._gate_timer.start(100)
         self._gate_message("Checking FH6 and publication access...")

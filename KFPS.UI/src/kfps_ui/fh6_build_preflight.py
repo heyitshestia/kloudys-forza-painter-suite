@@ -11,6 +11,7 @@ import socket
 import ssl
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from http.client import IncompleteRead
 from pathlib import Path
@@ -21,7 +22,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import psutil
 
 from fh6_rtti_registry import (
-    DEFAULT_RELAY_REMOTE_URL, MAX_REGISTRY_BYTES,
+    DEFAULT_RELAY_REMOTE_URL, MAX_REGISTRY_BYTES, MIN_MODULE_SIZE, MAX_MODULE_SIZE,
     normalize_profile, parse_registry_bytes,
 )
 from tools.fh6_rtti_calibrator.fh6_build_identity import Build, FileIdentityReader, SCHEMA, XboxPackage, xbox_package_for
@@ -75,6 +76,8 @@ class ApprovalDiagnostic:
             "connection": "KFPS could not reach the FH6 approval service. Check your connection and retry.",
             "storage": "KFPS could not access its local approval files. Check folder permissions and free space.",
             "disabled": "Online approval checks are disabled. Enable them or use Game saves.",
+            "access_denied": "Windows denied access to FH6. Start the game and KFPS with the same permissions, or use Game saves. Nothing was marked out of date.",
+            "inconclusive": "KFPS couldn't check the previous calibration. Wait for FH6 to finish loading and retry. Nothing was marked out of date.",
         }.get(self.reason, "Could not verify the FH6 approval. Retry or send a problem report with technical details.")
 
 
@@ -168,6 +171,8 @@ def _get(url, etag, limit):
     })
     if etag:
         request.add_header("If-None-Match", etag)
+    if "/builds/status?" in url:
+        request.add_header("X-KFPS-Local-Trial", "1")
     try:
         response = build_opener(_NoRedirect()).open(request, timeout=5)
     except HTTPError as exc:
@@ -242,6 +247,48 @@ def _exact_profile(build, status, raw):
     return None
 
 
+def _validate_trial(build, trial):
+    """A prior six-step result can be tested locally, never treated as an exact grant."""
+    if not isinstance(trial, dict) or set(trial) != {"build", "profile", "profile_id", "profile_sha256"}:
+        raise ApprovalIssue("invalid")
+    source = type(build)(**trial["build"])
+    if (source.storefront != build.storefront or source.arch != build.arch or source.game != build.game
+            or source.calibration_schema != build.calibration_schema
+            or tuple(map(int, source.game_build.split("."))) >= tuple(map(int, build.game_build.split(".")))):
+        raise ApprovalIssue("mismatch")
+    profile = complete_profile(trial["profile"], source)
+    if (profile["descriptor_offset"] + 16 + len(profile["update_code"]) > profile["module_size"]
+            or min(profile["vtable_offsets"]) < 8):
+        raise ApprovalIssue("invalid")
+    if not _exact_profile(source, trial, profile):
+        raise ApprovalIssue("mismatch")
+    return profile
+
+
+def _check_trial_once(pid, build, previous):
+    """Use only the existing read-only profile validator. No editor or layer search."""
+    import fh6_probe as probe
+    from game_profiles import get_profile
+    from native import process_memory_session
+
+    with process_memory_session(pid, writable=False):
+        size = probe.read_pe_image_size(pid, probe.get_base_address(pid))
+        if (type(size) is not int or not MIN_MODULE_SIZE <= size <= MAX_MODULE_SIZE
+                or isinstance(build, Build) and build.module_size != size):
+            raise ValueError("Unverified running module")
+        if previous["descriptor_offset"] + 16 + len(previous["update_code"]) > size:
+            return None
+        tables = [offset for offset in previous["vtable_offsets"] if 8 <= offset < size]
+        if not tables:
+            return None
+        # A changed image size alone is not a failed calibration. Only the
+        # in-memory transfer copy gets current bounds, never the source record.
+        local = normalize_profile({**previous, "module_size": size, "game_build": build.game_build,
+                                   "vtable_offsets": tables})
+        result = probe.locate_calibrated_clivery_group_rtti(pid, get_profile("fh6"), [local], trial=True)
+        return local if result else None
+
+
 class ApprovalClient:
     def __init__(self, runtime_root, get=_get, *, protect=None, unprotect=None, now=time.time):
         self.path = runtime_root / "fh6-rtti" / "RTTI.dat"
@@ -251,6 +298,8 @@ class ApprovalClient:
         self.unprotect = unprotect or self._unprotect
         self.endpoint = "status"
         self.pin = ""
+        self.trial = None
+        self.rejected = None
         self._candidate = None
 
     @staticmethod
@@ -300,6 +349,7 @@ class ApprovalClient:
     def check(self, build):
         self.pin = ""
         self._candidate = None
+        self.trial = self.rejected = None
         self.endpoint = "status"
         if os.environ.get("KFPS_DISABLE_RTTI_UPDATE", "").strip().lower() in {"1", "on", "yes", "true"}:
             raise ApprovalIssue("disabled")
@@ -355,6 +405,11 @@ class ApprovalClient:
         elif code == 200:
             status = json.loads(data.decode("utf-8"))
             state = _validate_status(build, status)
+            if "trial" in status:
+                if state != "unknown":
+                    raise ApprovalIssue("invalid")
+                self.trial = _validate_trial(build, status["trial"])
+                return "trial"
             if state == "community":
                 profile = complete_profile(status.get("profile"), build)
                 if not _exact_profile(build, status, profile):
@@ -378,6 +433,44 @@ class ApprovalClient:
         self._remember(build, status, profile, etag)
         self._pin(status, profile)
         return "approved"
+
+    def try_previous(self, build, pid, cancelled, recheck):
+        # Recheck the process, input and binary after each observation. A
+        # read error, changed process or cancellation is never negative evidence.
+        source = self.trial
+        revision = _digest(source)
+        marker = self.path.parent / "trials" / (_digest(asdict(build)) + ".json")
+        for attempt in range(2):
+            recheck()
+            try:
+                local = _check_trial_once(pid, build, source)
+            except (PermissionError, psutil.AccessDenied):
+                recheck()
+                raise ApprovalIssue("access_denied") from None
+            except Exception:
+                recheck()
+                raise ApprovalIssue("inconclusive") from None
+            recheck()
+            if local:
+                # This is not an approval or a newly completed six-step result.
+                # Never call _remember, set _candidate, or grant offline access.
+                self.pin = json.dumps({"build": asdict(build), "profile_id": local["profile_id"],
+                                       "profile_sha256": _digest(local), "profile": local,
+                                       "trial_source_version": source["game_build"],
+                                       "trial_source_sha256": revision}, separators=(",", ":"))
+                # This note is diagnostic only. A locked old note cannot
+                # overrule a successful check of the running game.
+                with suppress(OSError):
+                    marker.unlink(missing_ok=True)
+                return "compatible"
+            if not attempt and cancelled.wait(0.25):
+                raise ApprovalIssue("inconclusive")
+        try:
+            _write(marker, json.dumps({"stale_profile_sha256": revision, "checked_at": int(self.now())}).encode())
+        except OSError as exc:
+            raise ApprovalIssue("storage") from exc
+        self.rejected = revision
+        return "stale"
 
     def finish_candidate(self, success):
         candidate, self._candidate = self._candidate, None

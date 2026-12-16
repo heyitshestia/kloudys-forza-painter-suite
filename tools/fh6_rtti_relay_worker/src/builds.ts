@@ -72,6 +72,39 @@ export const LIVE_LEASE = `SELECT * FROM (${latest}) WHERE expires_at > unixepoc
 export const COMMUNITY_ROW = `SELECT * FROM community_calibrations WHERE build_key = ?1 AND expires_at > unixepoch()`;
 const COMMUNITY_BUSY = `SELECT expires_at FROM (${COMMUNITY_ROW}) WHERE profile_json IS NULL`;
 
+// Offer one previous revision for a local check, never as an approval. Both
+// sources are bounded and only exact, still-published bindings qualify.
+export async function previousCalibration(db: D1Database, target: Build | XboxPackage) {
+  const rows = await db.prepare(`
+    SELECT build_key, profile_sha256, 1 AS trusted FROM build_profile_bindings
+      JOIN (${REGISTRY_ROWS}) USING (profile_id)
+    UNION ALL
+    SELECT build_key, profile_sha256, 0 FROM community_calibrations
+      WHERE profile_json IS NOT NULL AND expires_at > unixepoch()
+  `).all<{build_key: string; profile_sha256: string; trusted: number}>();
+  const rank = (v: string) => v.split(".").map(n => n.padStart(5, "0")).join("");
+  const found = rows.results.flatMap(row => {
+    const source = parseCommunityBuild(JSON.parse(row.build_key));
+    if (!source || source.storefront !== target.storefront || source.arch !== target.arch ||
+        source.game !== target.game || source.calibration_schema !== target.calibration_schema ||
+        ("package_full_name" in source) !== ("package_full_name" in target) ||
+        rank(source.game_build) >= rank(target.game_build)) return [];
+    return [{ ...row, source, version: rank(source.game_build) }];
+  });
+  found.sort((a, b) => b.version.localeCompare(a.version) || b.trusted - a.trusted);
+  const first = found[0];
+  if (!first) return null;
+  if (found.some(x => x.version === first.version && x.trusted === first.trusted &&
+      x.profile_sha256 !== first.profile_sha256)) return "ambiguous";
+  const sql = first.trusted
+    ? `SELECT profile_json FROM profiles JOIN (${PUBLISHED_BUILD}) USING (profile_id) WHERE profile_sha256=?2`
+    : `SELECT profile_json FROM (${COMMUNITY_ROW}) WHERE profile_sha256=?2`;
+  const raw = await db.prepare(sql).bind(first.build_key, first.profile_sha256).first<string>("profile_json");
+  if (!raw) throw new Error("Prior calibration changed");
+  const profile = JSON.parse(raw);
+  return { build: first.source, profile_sha256: first.profile_sha256, profile_id: profile.profile_id, profile };
+}
+
 export async function buildStatus(db: D1Database, request: Request): Promise<Response> {
   const query = new URL(request.url).searchParams;
   const input: Record<string, unknown> = Object.fromEntries(query);
@@ -101,6 +134,11 @@ export async function buildStatus(db: D1Database, request: Request): Promise<Res
       profile_id: profile.profile_id, profile_sha256: shared.profile_sha256 });
   }
   if (shared) return json({ protocol: 1, build, state: "in_progress", expires_at: shared.expires_at });
+  if (request.headers.get("X-KFPS-Local-Trial") === "1") {
+    const trial = await previousCalibration(db, build);
+    if (trial === "ambiguous") return json({ protocol: 1, build, state: "ambiguous" });
+    if (trial) return json({ protocol: 1, build, state: "unknown", trial });
+  }
   return json({ protocol: 1, build, state: "unknown" });
 }
 

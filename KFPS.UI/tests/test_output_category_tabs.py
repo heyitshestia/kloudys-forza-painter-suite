@@ -407,6 +407,42 @@ SCRIPT = textwrap.dedent(r'''
                         for kind in (QEvent.KeyPress, QEvent.KeyRelease):
                             QCoreApplication.sendEvent(window, QKeyEvent(kind, ord(digit), Qt.NoModifier, digit))
                     js(find("KfpsCheckBox:Clear Extra Template Layers"), "click()")
+                    # Exercise the actual Outputs controls, including the handoff
+                    # recheck. Keep game access, publication and the bridge out.
+                    sys.path.insert(0, str(Path.cwd() / "KFPS.UI/tests"))
+                    from test_fh6_build_preflight import TARGET, PACKAGE, trial_reply
+                    from concurrent.futures import wait
+                    timer.stop()
+                    def check_gate(phase):
+                        assert not wait([transfer._check], timeout=3).not_done
+                        transfer._tick_gate()
+                        app.processEvents()
+                        assert transfer.preflightState == phase, (phase, transfer.preflightState, transfer.liveLog)
+                    with patch("kfps_ui.transfer_service.detect_single_running_game", return_value=TARGET), \
+                            patch("kfps_ui.transfer_service._birth", return_value=1.5), \
+                            patch("kfps_ui.transfer_service.running_build", return_value=PACKAGE), \
+                            patch.object(transfer._approval, "get", return_value=trial_reply(PACKAGE)), \
+                            patch("kfps_ui.fh6_build_preflight._check_trial_once") as read, \
+                            patch("kfps_ui.fh6_calibration._request_json") as publish, \
+                            patch.object(transfer._process, "start") as launch:
+                        read.side_effect = [None, None, PermissionError()]
+                        js(find("LiveExport"), "click()")
+                        check_gate("missing")
+                        assert "no longer matches" in find("CalibrationExplanation").property("text")
+                        assert window.grabWindow().save(str(profile / "outputs-calibration.png"))
+                        for item in ("CalibrationAction", "CalibrationWait", "CalibrationCancel", "CalibrationDecline"):
+                            button = find(item)
+                            assert button.isVisible() and button.isEnabled() and button.width() > 0, item
+                        js(find("CalibrationAction"), "click()")
+                        check_gate("retry")
+                        assert "Nothing was marked" in find("CalibrationExplanation").property("text")
+                        assert not find("CalibrationAction").isVisible()
+                        assert find("CalibrationRetry").isVisible()
+                        js(find("CalibrationCancel"), "click()")
+                        assert not transfer.preflightState and count.property("text") == "715"
+                        launch.assert_not_called()
+                        publish.assert_not_called()
+                    timer.start(350)
                     target = RunningGameProcess(ADAPTERS["fh5"], 1234, "FH5.exe")
                     with patch("kfps_ui.transfer_service.detect_single_running_game", return_value=target), \
                             patch.object(transfer._process, "start") as launch:
@@ -531,15 +567,16 @@ class OutputCategoryTabsTests(unittest.TestCase):
                     location = profile / key.lower()
                     location.mkdir()
                     env[key] = str(location)
-                process = subprocess.run([sys.executable, "-I", "-B", "-c", SCRIPT, str(profile), theme, str(width), str(height)],
-                                         cwd=ROOT, env=env, capture_output=True, text=True, timeout=40,
+                process = subprocess.run([sys.executable, "-I", "-B", "-", str(profile), theme, str(width), str(height)],
+                                         input=SCRIPT, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=40,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 evidence = os.environ.get("KFPS_OUTPUT_TABS_EVIDENCE", "")
                 if evidence:
                     case = "community" if os.environ.get("KFPS_OUTPUTS_SINGLE_CASE") else "outputs"
                     target = Path(evidence) / case / (theme.replace(" ", "-") + "-" + scale)
                     target.mkdir(parents=True, exist_ok=True)
-                    for name in ("outputs.png", "outputs-actions.png", "outputs-result.png", "liveries.png", "result.json"):
+                    for name in ("outputs.png", "outputs-actions.png", "outputs-result.png", "outputs-calibration.png",
+                                 "liveries.png", "result.json"):
                         if (profile / name).is_file():
                             shutil.copy2(profile / name, target / name)
                     (target / "process.log").write_text(process.stdout + process.stderr, encoding="utf-8")

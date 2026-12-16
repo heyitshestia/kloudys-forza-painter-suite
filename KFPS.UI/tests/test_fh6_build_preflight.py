@@ -61,6 +61,20 @@ def community(profile):
                   profile_sha256=hashlib.sha256(raw).hexdigest())
 
 
+def trial_reply(target, **changes):
+    previous = replace(target, game_build="1.2.3.3", **(
+        {"package_full_name": target.package_full_name.replace("1.2.3.4", "1.2.3.3")}
+        if isinstance(target, identity.XboxPackage) else {"exe_sha256": "f" * 64, "module_size": BUILD.module_size}))
+    source = normalize_profile({**PROFILE, "game_build": previous.game_build, "evidence": {
+        "workflow": "six_step_template_calibration", "confidence": "high", "scan_count": 6,
+        "distinct_counts": [3000, 2997, 2994, 2991, 2988, 2985]}})
+    trial = json.loads(community(source)[2])
+    del trial["protocol"], trial["state"]
+    trial.update(build=asdict(previous))
+    trial.update(changes)
+    return status("unknown", build=asdict(target), trial=trial)
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -85,11 +99,14 @@ class ApprovalTests(Fixture):
             response = opener.return_value.open.return_value
             response.status = 200
             response.read.return_value = b"{}"
-            _get("https://synthetic.invalid/v1/builds/status", '"cached"', 4096)
+            _get("https://synthetic.invalid/v1/builds/status?game=fh6", '"cached"', 4096)
             request = opener.return_value.open.call_args.args[0]
             self.assertEqual(request.get_header("User-agent"), "KFPS-RTTI-Updater/1")
             self.assertEqual(request.get_header("Cache-control"), "no-cache")
             self.assertEqual(request.get_header("If-none-match"), '"cached"')
+            self.assertEqual(request.get_header("X-kfps-local-trial"), "1")
+            _get("https://synthetic.invalid/v1/RTTI.dat", "", 4096)
+            self.assertIsNone(opener.return_value.open.call_args.args[0].get_header("X-kfps-local-trial"))
 
     def approve(self):
         self.get.side_effect = [APPROVED, (200, "", REGISTRY)]
@@ -444,6 +461,234 @@ class TransferTests(Fixture):
         self.post.assert_not_called()
         self.launch.assert_not_called()
         self.assertEqual(self.get.call_count, 1)
+
+    def test_trial_rejects_mixed_stores_future_versions_and_corrupt_profiles(self):
+        trial = json.loads(trial_reply(BUILD)[2])["trial"]
+        for changes in ({"build": {**trial["build"], "storefront": "steam"}},
+                        {"build": asdict(PACKAGE)}, {"build": asdict(BUILD)},
+                        {"build": {**trial["build"], "game_build": "1.2.3.5"}},
+                        {"profile_sha256": "1" * 64}, {"profile": PROFILE}):
+            with self.subTest(changes=changes), patch("kfps_ui.fh6_build_preflight._check_trial_once") as check:
+                self.get.return_value = trial_reply(BUILD, **changes)
+                self.service.exportJson(17)
+                self.finish_check()
+                self.assertEqual(self.service.preflightState, "retry")
+                check.assert_not_called()
+                self.service.cancelPreflight()
+        self.post.assert_not_called()
+        self.launch.assert_not_called()
+
+    def _trial_fixture(self, target):
+        self.metadata.return_value = target
+        self.get.return_value = trial_reply(target)
+        self.session = self.enterContext(patch("native.process_memory_session"))
+        self.enterContext(patch("fh6_probe.get_base_address", return_value=1000))
+        self.enterContext(patch("fh6_probe.read_pe_image_size", return_value=BUILD.module_size + 4096))
+        self.enterContext(patch("fh6_probe.read_u64", return_value=1200))
+        self.enterContext(patch("fh6_probe.read_u32", side_effect=lambda _, address: {
+            1200: 1, 1212: 64, 1220: 200}[address]))
+        return self.enterContext(patch("fh6_probe.read_process_memory", return_value=b"TEST"))
+
+    def _assert_compatible(self, target):
+        self.service.exportJson(715)
+        self.finish_check()
+        self.launch.assert_called_once()
+        self.assertIn("verified locally", self.service.status)
+        self.assertEqual(self.launch.call_args.args[1][-1], "715")
+        pin = self.service._process.processEnvironment().value(PROFILE_PIN_ENV)
+        self.assertEqual(json.loads(pin)["build"], asdict(target))
+        with patch.dict(os.environ, {PROFILE_PIN_ENV: pin}):
+            profiles, meta = load_runtime_profiles(self.root, {})
+            self.assertEqual(meta["refresh"]["result"], "pinned")
+            self.assertEqual((profiles[0]["game_build"], profiles[0]["module_size"]),
+                             (target.game_build, BUILD.module_size + 4096))
+        self.service._finished(0, QProcess.NormalExit)
+        self.assertFalse(self.client.has_exact_cache(target))
+        self.assertFalse(self.client.path.exists())
+        self.assertFalse(self.client.rejected)
+        self.post.assert_not_called()
+
+    def test_previous_steam_revision_still_works_with_new_executable_and_size(self):
+        target = replace(BUILD, storefront="steam", module_size=BUILD.module_size + 4096)
+        self._trial_fixture(target)
+        self._assert_compatible(target)
+        self.session.assert_called_once_with(TARGET.pid, writable=False)
+
+    def test_previous_revision_only_continues_the_unchanged_import(self):
+        read = self._trial_fixture(PACKAGE)
+        src = self.root / "synthetic.json"
+        src.write_text("{}")
+        self.service.jsons.selectedPath = str(src)
+
+        def replaced(*args):
+            src.write_text('{"replaced":true}')
+            return b"TEST"
+
+        read.side_effect = replaced
+        self.service.importJson(str(src), 29, True)
+        self.finish_check()
+        self.assertEqual(self.service.status, "Request changed")
+        self.launch.assert_not_called()
+        self.assertFalse(self.client.rejected)
+        read.side_effect = None
+        self.service.importJson(str(src), 29, True)
+        self.finish_check()
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[1][2:],
+                         ["import", "--game", "fh6", "--pid", "1234", "--layer-count", "29",
+                          "--json", str(src), "--clear-unused"])
+        self.post.assert_not_called()
+
+    def test_xbox_trial_recovers_after_one_bad_observation(self):
+        read = self._trial_fixture(PACKAGE)
+        read.side_effect = [b"FAIL", b"TEST"]
+        self._assert_compatible(PACKAGE)
+        self.assertEqual(read.call_count, 2)
+
+    def test_trial_incomplete_or_denied_never_marks_stale(self):
+        read = self._trial_fixture(PACKAGE)
+        for outcomes in ([PermissionError("private")], [b"T"], [b"\0" * 4], [b"FAIL", OSError("private")]):
+            with self.subTest(outcomes=outcomes):
+                read.side_effect = outcomes
+                self.service.exportJson(715)
+                self.finish_check()
+                self.assertEqual(self.service.preflightState, "retry")
+                self.assertIn("Nothing was marked", self.service.preflightDetail)
+                self.assertNotIn("private", self.service.preflightDetail)
+                self.assertFalse(self.client.rejected)
+                self.service.cancelPreflight()
+        self.assertFalse((self.client.path.parent / "trials").exists())
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_steam_access_denied_at_session_open_is_not_a_stale_calibration(self):
+        target = replace(BUILD, storefront="steam", module_size=BUILD.module_size + 4096)
+        read = self._trial_fixture(target)
+        self.session.return_value.__enter__.side_effect = PermissionError(13, "private")
+        self.service.exportJson(715)
+        self.finish_check()
+        self.assertEqual(self.service.preflightState, "retry")
+        self.assertIn("Windows denied access", self.service.preflightDetail)
+        self.assertIn("Game saves", self.service.preflightDetail)
+        self.assertNotIn("private", self.service.preflightDetail)
+        diagnostic = self.service.log.calibration_event.call_args.kwargs["diagnostic"]
+        self.assertEqual((diagnostic.endpoint, diagnostic.reason), ("trial", "access_denied"))
+        self.assertFalse((self.client.path.parent / "trials").exists())
+        read.assert_not_called()
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_trial_missing_fields_are_not_proof_of_staleness(self):
+        self._trial_fixture(PACKAGE)
+        with patch("fh6_probe.read_u32", return_value=None):
+            self.service.exportJson(715)
+            self.finish_check()
+        self.assertEqual(self.service.preflightState, "retry")
+        self.assertFalse(self.client.rejected)
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_mismatch_marker_is_local_until_consent_then_bound_to_acquire(self):
+        target = replace(BUILD, module_size=BUILD.module_size + 4096)
+        read = self._trial_fixture(target)
+        read.return_value = b"FAIL"
+        self.service.exportJson(12)
+        self.finish_check()
+        self.assertEqual(self.service.preflightState, "missing")
+        self.assertIn("no longer matches", self.service.preflightDetail)
+        self.assertEqual(read.call_count, 2)
+        marker, = (self.client.path.parent / "trials").glob("*.json")
+        digest = json.loads(self.get.return_value[2])["trial"]["profile_sha256"]
+        self.assertEqual(json.loads(marker.read_text())["stale_profile_sha256"], digest)
+        self.post.assert_not_called()
+        self.service.declineCalibration()
+        self.post.assert_not_called()
+        self._guide_fixture()
+        self.module.return_value["size"] = target.module_size
+        identity.FileIdentityReader.read.return_value = target
+        self.post.side_effect = None
+        self.post.return_value = {"protocol": 1, "build": asdict(target), "state": "waiting"}
+        self.service.exportJson(12)
+        self.finish_check()
+        self.service.calibrationHandoff()
+        self.finish_check()
+        self._pump("waiting")
+        self.assertEqual(self.post.call_args.kwargs["body"]["stale_profile_sha256"], digest)
+        self.assertEqual(read.call_count, 6)
+        self.launch.assert_not_called()
+
+    def test_trial_cancelled_during_first_check_is_not_reported(self):
+        from threading import Event
+        entered, resume = Event(), Event()
+        read = self._trial_fixture(PACKAGE)
+
+        def delayed(*args):
+            entered.set()
+            resume.wait(2)
+            return b"FAIL"
+
+        read.side_effect = delayed
+        self.service.exportJson(715)
+        future = self.service._check
+        try:
+            self.assertTrue(entered.wait(2))
+            self.service.cancelPreflight()
+        finally:
+            resume.set()
+        future.exception(timeout=3)
+        self.service._tick_gate()
+        self.assertEqual(read.call_count, 1)
+        self.assertFalse((self.client.path.parent / "trials").exists())
+        self.assertFalse(self.client.rejected)
+        self.post.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_trial_concurrent_lease_preempts_local_failure(self):
+        read = self._trial_fixture(PACKAGE)
+        read.return_value = b"FAIL"
+        self.service.exportJson(715)
+        self.finish_check()
+        self.assertEqual(self.service.preflightState, "missing")
+        self.get.return_value = status("in_progress", build=asdict(PACKAGE), expires_at=2000000000)
+        self.service.calibrationHandoff()
+        self.finish_check()
+        self.assertEqual(self.service.preflightState, "waiting")
+        self.assertFalse(self.client.rejected)
+        self.assertEqual(read.call_count, 2)
+        self.post.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_trial_recovers_during_prompt_without_uploading_or_replacing_value(self):
+        read = self._trial_fixture(PACKAGE)
+        read.side_effect = [b"FAIL", b"FAIL", b"TEST", b"TEST"]
+        self.service.exportJson(715)
+        self.finish_check()
+        marker, = (self.client.path.parent / "trials").glob("*.json")
+        with patch.object(Path, "unlink", side_effect=PermissionError()):
+            self.service.calibrationHandoff()
+            self.finish_check()
+        self.assertEqual(self.service.preflightState, "resume_choice")
+        self.assertIn("now matches", self.service.preflightDetail)
+        self.assertIsNone(self.client.rejected)
+        self.launch.assert_not_called()
+        self.assertTrue(marker.exists())
+        self.service.retryPreflight()
+        self.finish_check()
+        self.assertFalse(marker.exists())
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[1][-1], "715")
+        self.post.assert_not_called()
+
+    def test_trial_abandoned_when_game_changes_between_reads(self):
+        read = self._trial_fixture(PACKAGE)
+        read.return_value = b"FAIL"
+        self.metadata.side_effect = [PACKAGE, PACKAGE, BUILD]
+        self.service.exportJson(23)
+        self.finish_check()
+        self.assertEqual(self.service.status, "Request changed")
+        self.assertFalse(self.client.rejected)
+        self.post.assert_not_called()
+        self.launch.assert_not_called()
 
     def _guide_fixture(self):
         from tools.fh6_rtti_calibrator import kfps_fh6_six_step_locator_calibrator as helper

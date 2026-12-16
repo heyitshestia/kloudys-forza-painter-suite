@@ -55,6 +55,7 @@ class Calibration:
         self.retrying = False
         self.anchor: _TemplateIdentity | None = None
         self.profile = None
+        self.rejected = None
         self._release_needed = False
 
     def check_cancelled(self):
@@ -70,6 +71,8 @@ class Calibration:
 
     def _request(self, action):
         body = {"protocol": 1, "build": asdict(self.build), "token": self.token}
+        if action == "acquire" and self.rejected:
+            body["stale_profile_sha256"] = self.rejected
         if action == "submit":
             body["profile"] = self.profile
         for attempt in range(2):

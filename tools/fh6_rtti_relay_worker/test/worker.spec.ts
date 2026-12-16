@@ -73,6 +73,90 @@ beforeEach(async () => {
 });
 
 describe("FH6 RTTI relay", () => {
+  it("offers a prior calibration for a local check only, with build-specific advisory reporting", async () => {
+    const make = (game_build: string) => ({
+      game: "fh6", storefront: "xbox", game_build, arch: "x64",
+      calibration_schema: "six_step_template_calibration_v1",
+      package_full_name: `Microsoft.ForteBaseGame_${game_build}_x64__8wekyb3d8bbwe`,
+    });
+    const status = async (build: Record<string, string>, trial = true) => {
+      const res = await SELF.fetch("https://rtti.test/v1/builds/status?" + new URLSearchParams(build),
+        { headers: trial ? {"X-KFPS-Local-Trial": "1"} : {} });
+      expect(res.status).toBe(200);
+      return await res.json() as {state: string; trial?: {build: unknown; profile_sha256: string}};
+    };
+    const post = async (action: string, version: string, extra = {}) => {
+      const res = await SELF.fetch("https://rtti.test/v1/builds/community/" + action, {
+        method:"POST", body:JSON.stringify({protocol:1, build:make(version), token:"c".repeat(64), ...extra}),
+      });
+      return res.status === 200 ? (await res.json() as {state: string}).state : res.status;
+    };
+    for (const version of ["3.10.0.0", "3.9.0.0", "3.12.0.0"]) {
+      const profile = await normalizeProfile({...validProfile(), game_build:version}, true);
+      expect(await post("acquire",version)).toBe("leased");
+      expect(await post("submit",version,{profile})).toBe("shared");
+    }
+    const target = make("3.11.0.0");
+    expect((await status(target,false)).trial).toBeUndefined();
+    expect((await status(make("3.8.0.0"))).trial).toBeUndefined();
+    const { package_full_name, ...base } = target;
+    const executable = {...base, module_size:"187904000", exe_sha256:"f".repeat(64)};
+    expect((await status(executable)).trial).toBeUndefined();
+    expect((await status({...executable,storefront:"steam"})).trial).toBeUndefined();
+    const reply = await status(target);
+    expect(reply.state).toBe("unknown");
+    expect(reply.trial?.build).toEqual(make("3.10.0.0"));
+    expect(await post("acquire",target.game_build,{stale_profile_sha256:"0".repeat(64)})).toBe(409);
+    const stale_profile_sha256 = reply.trial!.profile_sha256;
+    expect(await post("acquire",target.game_build,{stale_profile_sha256})).toBe("leased");
+    expect((await status(target)).state).toBe("in_progress");
+    expect(await env.DB.prepare("SELECT stale_profile_sha256 FROM community_calibrations WHERE owner_hash IS NOT NULL")
+      .first("stale_profile_sha256")).toBe(stale_profile_sha256);
+    expect((await status(make("3.10.0.0"))).state).toBe("community");
+    expect(await post("release",target.game_build)).toBe("released");
+    expect((await status(target)).trial?.build).toEqual(make("3.10.0.0"));
+    expect(await post("acquire",target.game_build,{stale_profile_sha256})).toBe("leased");
+    const replacement = await normalizeProfile({...validProfile(), game_build:target.game_build, update_code:"123456"}, true);
+    expect(await post("submit",target.game_build,{profile:replacement})).toBe("shared");
+    const current = await status(target);
+    expect(current.state).toBe("community");
+    expect(current.trial).toBeUndefined();
+    expect(await env.DB.prepare("SELECT count(*) AS n FROM community_calibrations WHERE stale_profile_sha256=? AND profile_json IS NOT NULL")
+      .bind(stale_profile_sha256).first("n")).toBe(1);
+    expect((await status(make("3.10.0.0"))).state).toBe("community");
+    await env.DB.prepare("UPDATE community_calibrations SET expires_at=1").run();
+    expect((await status(target)).trial).toBeUndefined();
+  });
+
+  it("does not guess between conflicting prior records or override an exact match", async () => {
+    const make = (hash: string, version: string) => ({
+      game: "fh6", storefront: "steam", game_build: version, arch: "x64",
+      calibration_schema: "six_step_template_calibration_v1",
+      exe_sha256: hash.repeat(64), module_size: 187904000,
+    });
+    const status = async (build: ReturnType<typeof make>) => {
+      const query = new URLSearchParams({...build, module_size: String(build.module_size)});
+      const reply = await SELF.fetch("https://rtti.test/v1/builds/status?" + query,
+        { headers: {"X-KFPS-Local-Trial": "1"} });
+      expect(reply.status).toBe(200);
+      return reply.json();
+    };
+    for (const [hash, update_code] of [["a", "123456"], ["b", "654321"]]) {
+      const profile = await normalizeProfile({...validProfile(), update_code}, true);
+      const build = make(hash, profile.game_build);
+      for (const action of ["acquire", "submit"]) {
+        const reply = await SELF.fetch("https://rtti.test/v1/builds/community/" + action, {
+          method: "POST", body: JSON.stringify({protocol:1, build, token:hash.repeat(64),
+            ...(action === "submit" ? {profile} : {})}),
+        });
+        expect(reply.status).toBe(200);
+      }
+    }
+    const target = make("c", "3.399.0.0");
+    expect(await status(target)).toEqual({protocol:1, build:target, state:"ambiguous"});
+    expect(await status(make("a", "3.398.92.0"))).toMatchObject({state:"community"});
+  });
+
   it("deduplicates public six-step uploads atomically without enrolling or publishing globally", async () => {
     const profile = await normalizeProfile(validProfile(), true);
     const build = { game: "fh6", game_build: profile.game_build, module_size: profile.module_size,
@@ -117,6 +201,14 @@ describe("FH6 RTTI relay", () => {
     const approved = await SELF.fetch("https://rtti.test/v1/builds/status?" + query);
     expect(await approved.json()).toEqual({ protocol: 1, build, state: "approved", profile_id: "fh6-4cc182a67116f120ea47",
       profile_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const next = new URLSearchParams(query);
+    next.set("game_build", "3.399.0.0");
+    next.set("exe_sha256", "d".repeat(64));
+    const offer = await SELF.fetch("https://rtti.test/v1/builds/status?" + next, {headers: {"X-KFPS-Local-Trial":"1"}});
+    expect(await offer.json()).toMatchObject({state:"unknown",trial:{build,profile}});
+    next.set("storefront","xbox");
+    expect(await (await SELF.fetch("https://rtti.test/v1/builds/status?" + next,
+      {headers: {"X-KFPS-Local-Trial":"1"}})).json()).not.toHaveProperty("trial");
     query.set("storefront", "xbox");
     const unknown = await SELF.fetch("https://rtti.test/v1/builds/status?" + query);
     expect(await unknown.json()).toMatchObject({ state: "unknown" });

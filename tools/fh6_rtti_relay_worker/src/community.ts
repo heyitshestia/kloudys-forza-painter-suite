@@ -1,4 +1,4 @@
-import { COMMUNITY_ROW, LIVE_LEASE, MAX_LIFETIME, parseCommunityBuild, PUBLISHED_BUILD, TTL } from "./builds";
+import { COMMUNITY_ROW, LIVE_LEASE, MAX_LIFETIME, parseCommunityBuild, previousCalibration, PUBLISHED_BUILD, TTL } from "./builds";
 import { canonicalJson, json, sha256Hex } from "./protocol";
 import { normalizeProfile, type NormalizedProfile } from "./registry";
 
@@ -12,9 +12,11 @@ const conflict = () => json({ error: "calibration changed; check the current res
 // written to the trusted registry, legacy clients, audit identities or outbox.
 export async function communityOperation(db: D1Database, action: string, body: Record<string, unknown>) {
   const build = parseCommunityBuild(body.build);
+  const rejected = action === "acquire" && Object.hasOwn(body, "stale_profile_sha256");
   if (!build || body.protocol !== 1 || typeof body.token !== "string"
       || body.token.length !== 64 || /[^0-9a-f]/.test(body.token)
-      || Object.keys(body).length !== (action === "submit" ? 4 : 3)) {
+      || (rejected && (typeof body.stale_profile_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.stale_profile_sha256)))
+      || Object.keys(body).length !== (action === "submit" || rejected ? 4 : 3)) {
     return json({ error: "invalid contribution" }, 400);
   }
   const key = canonicalJson(build);
@@ -24,14 +26,18 @@ export async function communityOperation(db: D1Database, action: string, body: R
   const published = db.prepare(PUBLISHED_BUILD).bind(key);
 
   if (action === "acquire") {
+    if (rejected) {
+      const prior = await previousCalibration(db, build);
+      if (!prior || prior === "ambiguous" || prior.profile_sha256 !== body.stale_profile_sha256) return conflict();
+    }
     const [, , approved, reserved, shared] = await db.batch<Record<string, unknown>>([
       db.prepare("DELETE FROM community_calibrations WHERE expires_at <= unixepoch()"),
-      db.prepare(`INSERT INTO community_calibrations(build_key,owner_hash,started_at,expires_at)
-        SELECT ?1,?2,unixepoch(),unixepoch()+${TTL}
+      db.prepare(`INSERT INTO community_calibrations(build_key,owner_hash,started_at,expires_at,stale_profile_sha256)
+        SELECT ?1,?2,unixepoch(),unixepoch()+${TTL},?3
         WHERE NOT EXISTS (${PUBLISHED_BUILD}) AND NOT EXISTS (${LIVE_LEASE})
           AND (SELECT COUNT(*) FROM community_calibrations) < ${MAX_SLOTS}
           AND (SELECT COUNT(*) FROM community_calibrations WHERE owner_hash IS NOT NULL) < ${MAX_ACTIVE}
-        ON CONFLICT(build_key) DO NOTHING`).bind(key, owner),
+        ON CONFLICT(build_key) DO NOTHING`).bind(key, owner, rejected ? body.stale_profile_sha256 : null),
       published, db.prepare(`SELECT expires_at FROM (${LIVE_LEASE})`).bind(key), current,
     ]);
     const row = shared.results[0];
