@@ -1,5 +1,11 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.18
+
+- Getting a "username or password is incorrect" error when importing into FH6? KFPS was tripping over drives it couldn't access, even if your saves were somewhere else. It'll skip those drives now.
+- If the FH6 live check loses connection, KFPS will try the check once more on its own. It won't import your vinyl twice.
+- Still getting "FH6 approval unavailable"? You'll get a clearer reason now. Send me a problem report with technical details so I can see what went wrong.
+
 ## 3.2.17
 
 - Community should load quicker now. Switch tabs and come back and you'll be right where you left off, filters and all.

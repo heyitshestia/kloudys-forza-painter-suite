@@ -269,6 +269,52 @@ class ServiceTests(unittest.TestCase):
     def assert_no_stage(self):
         self.assertEqual([], list(self.account.containers.glob(".kfps-*")))
 
+    @unittest.skipUnless(os.name == "nt", "Windows mapped-drive failure")
+    def test_unrelated_inaccessible_drive_does_not_block_local_import(self):
+        from game_adapters import discovery
+
+        self.roots.stop()
+        original = self.groups()[0]
+        before = snapshot(original)
+        stat = Path.stat
+
+        def fake_stat(path, *args, **kwargs):
+            if path.drive == "Z:":
+                raise OSError(0, "private network detail", str(path), 1326)
+            if path == Path(path.anchor):
+                raise FileNotFoundError(2, "synthetic")
+            return stat(path, *args, **kwargs)
+
+        # No real drives are enumerated or searched.
+        with patch.object(discovery.string, "ascii_uppercase", "Z"), patch.object(Path, "stat", fake_stat), \
+                patch.object(self.service, "_load_cached_roots", return_value=[self.root]):
+            self.service._create_folder_install_work(self.source, "fh6")
+        created, = set(self.groups()) - {original}
+        self.assertEqual(59, len(decode_forza_source(created / "C_group", game="fh6").layers))
+        self.assertEqual(before, snapshot(original))
+        self.assert_no_stage()
+        logs = str(self.service.log.append.call_args_list)
+        self.assertIn("1326", logs)
+        self.assertNotIn("private network detail", logs)
+
+    def test_inaccessible_cached_paths_do_not_discard_valid_roots(self):
+        hidden = self.root / "private-share"
+        cache = self.service._root_cache_file("fh6")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"roots": [str(hidden), str(self.root)]}))
+        original = Path.exists
+
+        def fake_exists(path):
+            if path == hidden:
+                raise PermissionError(13, "private-share")
+            return original(path)
+
+        with patch.object(Path, "exists", fake_exists):
+            self.assertEqual(self.service._load_cached_roots("fh6"), [self.root])
+            self.service._save_cached_roots([hidden, self.root], "fh6")
+        self.assertEqual(json.loads(cache.read_text())["roots"], [str(self.root.resolve())])
+        self.assertNotIn("private-share", str(self.service.log.append.call_args_list))
+
     def test_real_worker_creates_fresh_verified_entries_not_header_copies(self):
         original = self.groups()[0]
         before = snapshot(original)

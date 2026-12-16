@@ -21,7 +21,10 @@ from live_memory_locator.fh6_recovery import (
 )
 
 from .app_paths import AppPaths
-from .fh6_build_preflight import ApprovalClient, ApprovalIssue, BuildSourceUnavailable, running_build
+from .fh6_build_preflight import (
+    ApprovalClient, ApprovalDiagnostic, ApprovalIssue, BuildSourceUnavailable, TemporaryOutage,
+    approval_diagnostic, running_build,
+)
 from .json_service import JsonService
 from .log_service import LogService
 from .lifecycle import discard_queued_events
@@ -259,7 +262,7 @@ class TransferService(QObject):
             f"Exporting current {adapter.short_label} group",
         )
 
-    def _trace(self, stage, outcome, step=None, *, store="unknown"):
+    def _trace(self, stage, outcome, step=None, *, store="unknown", diagnostic=None):
         if not self._trace_id:
             return
         now = monotonic()
@@ -269,10 +272,12 @@ class TransferService(QObject):
                                        store=build.storefront if build else store,
                                        version=build.game_build if build else "unknown",
                                        step=self._step if step is None else step,
+                                       diagnostic=diagnostic,
                                        elapsed_ms=round((now - self._trace_start) * 1000))
         except Exception:
             pass  # Diagnostics must not interrupt a transfer or leave a reservation behind.
-        self._trace_start = now
+        if outcome != "retry":
+            self._trace_start = now
 
     def _request_transfer(self, target, args, status):
         self._trace_id = ""
@@ -315,17 +320,34 @@ class TransferService(QObject):
             raise _ChangedRequest
         if cancelled.is_set():
             raise ValueError("Cancelled")
-        try:
-            state = self._approval.check(build)
-        except ApprovalIssue as exc:
-            return build, exc.state, ""
-        except Exception:
-            return build, "cached_offline" if self._approval.has_exact_cache(build) else "unavailable", ""
+        # Retry only the read-only approval lookup. Never replay a transfer,
+        # calibration, or a request rejected by the server.
+        retried = None
+        while True:
+            try:
+                state = self._approval.check(build)
+                break
+            except Exception as exc:
+                problem = approval_diagnostic(exc, self._approval.endpoint)
+                headers = getattr(exc.__cause__, "headers", None)
+                if isinstance(exc, TemporaryOutage) and retried is None and not (headers and headers.get("Retry-After")):
+                    if cancelled.wait(0.75):
+                        raise _ChangedRequest
+                    pending.verify()
+                    if running_build(pending.target, cancelled) != build or cancelled.is_set():
+                        raise _ChangedRequest
+                    retried = problem
+                    continue
+                if isinstance(exc, ApprovalIssue):
+                    state = "unavailable" if exc.state == "disabled" else exc.state
+                else:
+                    state = "cached_offline" if self._approval.has_exact_cache(build) else "unavailable"
+                return build, state, "", retried, problem
         if state in ("approved", "community", "last_known", "unknown", "in_progress"):
             if cancelled.is_set() or running_build(pending.target, cancelled) != build:
                 raise _ChangedRequest
             pending.verify()
-        return build, state, self._approval.pin
+        return build, state, self._approval.pin, retried, None
 
     def _tick_gate(self):
         if self._closed or not self._gate:
@@ -345,8 +367,9 @@ class TransferService(QObject):
         if self._gate == "admin_running":
             self._finish_admin(future)
             return
+        retried = problem = None
         try:
-            self._build, state, pin = future.result()
+            self._build, state, pin, retried, problem = future.result()
         except (_ChangedRequest, psutil.NoSuchProcess, FileNotFoundError):
             self._trace("identity", "changed")
             self._end_gate("Request changed", "The selected game or input changed. Start a new transfer.")
@@ -357,9 +380,12 @@ class TransferService(QObject):
             return
         except Exception:
             state = "unavailable"
+            problem = ApprovalDiagnostic("identity", "unexpected")
 
         self._trace_build = self._build
-        self._trace("lookup", state)
+        if retried:
+            self._trace("lookup", "retry", diagnostic=retried)
+        self._trace("lookup", state, diagnostic=problem)
         if (state in ("approved", "community", "last_known") and pin) or (state == "unknown" and self._gate == "handoff_check"):
             pending = self._pending_transfer
             if not self._request_unchanged():
@@ -389,6 +415,12 @@ class TransferService(QObject):
             self._wizard = False
             self._gate = "retry"
             self._status = "FH6 approval unavailable"
+            if state in ("unavailable", "cached_offline") and problem:
+                detail = problem.message()
+                if state == "cached_offline":
+                    detail += " An exact accepted profile is cached but cannot be used right now."
+                self._gate_message(detail)
+                return
             detail = {"ambiguous": "The registry has conflicting approvals.",
                       "denied": "The relay denied the request. Cached approval is not usable.",
                       "invalid": "The relay returned invalid approval data. No profile was accepted.",

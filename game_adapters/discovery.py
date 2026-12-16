@@ -4,7 +4,7 @@ import os
 import string
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from .contracts import GameAdapter
 
@@ -28,15 +28,31 @@ SKIP_DIRECTORY_NAMES = {
 }
 
 
-def unique_existing_paths(paths: Iterable[Path]) -> list[Path]:
+SkipHandler = Callable[[Path, OSError], None]
+
+
+def _available(path: Path, *, directory: bool = False, on_skip: SkipHandler | None = None) -> bool:
+    # Even exists() can raise on a disconnected or unauthenticated mapped drive.
+    # Only use this for optional discovery, never to validate a chosen destination.
+    try:
+        return path.is_dir() if directory else path.exists()
+    except OSError as exc:
+        if on_skip:
+            on_skip(path, exc)
+        return False
+
+
+def unique_existing_paths(paths: Iterable[Path], *, on_skip: SkipHandler | None = None) -> list[Path]:
     unique: list[Path] = []
     seen: set[str] = set()
     for path in paths:
-        if not path.exists():
-            continue
         try:
+            if not path.exists():
+                continue
             key = str(path.resolve()).casefold()
-        except OSError:
+        except OSError as exc:
+            if on_skip:
+                on_skip(path, exc)
             continue
         if key not in seen:
             seen.add(key)
@@ -44,16 +60,18 @@ def unique_existing_paths(paths: Iterable[Path]) -> list[Path]:
     return unique
 
 
-def windows_drive_roots() -> list[Path]:
+def windows_drive_roots(*, on_skip: SkipHandler | None = None) -> list[Path]:
     if os.name == "nt":
-        return [Path(f"{letter}:/") for letter in string.ascii_uppercase if Path(f"{letter}:/").exists()]
-    return [path for path in (Path("C:/"), Path("/mnt/c"), Path("/mnt/d"), Path("/mnt/e")) if path.exists()]
+        candidates = [Path(f"{letter}:/") for letter in string.ascii_uppercase]
+    else:
+        candidates = [Path("C:/"), Path("/mnt/c"), Path("/mnt/d"), Path("/mnt/e")]
+    return [path for path in candidates if _available(path, on_skip=on_skip)]
 
 
-def find_xboxgames_roots(drive: Path) -> list[Path]:
+def find_xboxgames_roots(drive: Path, *, on_skip: SkipHandler | None = None) -> list[Path]:
     found: list[Path] = []
     direct = drive / "XboxGames"
-    if direct.is_dir():
+    if _available(direct, directory=True, on_skip=on_skip):
         found.append(direct)
     queue: list[tuple[Path, int]] = [(drive, 0)]
     seen: set[str] = set()
@@ -73,7 +91,7 @@ def find_xboxgames_roots(drive: Path) -> list[Path]:
         if depth >= 3:
             continue
         try:
-            children = [item for item in current.iterdir() if item.is_dir()]
+            children = [item for item in current.iterdir() if _available(item, directory=True)]
         except OSError:
             continue
         for child in children:
@@ -82,15 +100,15 @@ def find_xboxgames_roots(drive: Path) -> list[Path]:
                 continue
             if name == "xboxgames" or depth < 2:
                 queue.append((child, depth + 1))
-    return unique_existing_paths(found)
+    return unique_existing_paths(found, on_skip=on_skip)
 
 
-def discover_xbox_game_save_roots() -> list[Path]:
+def discover_xbox_game_save_roots(*, on_skip: SkipHandler | None = None) -> list[Path]:
     roots: list[Path] = []
-    for drive in windows_drive_roots():
-        for xbox_root in find_xboxgames_roots(drive):
+    for drive in windows_drive_roots(on_skip=on_skip):
+        for xbox_root in find_xboxgames_roots(drive, on_skip=on_skip):
             roots.extend((xbox_root / "GameSave", xbox_root / "GameSave" / "pgs"))
-    return unique_existing_paths(roots)
+    return unique_existing_paths(roots, on_skip=on_skip)
 
 
 def steam_install_roots() -> list[Path]:
@@ -126,10 +144,10 @@ def discover_steam_remote_roots(app_id: str) -> list[Path]:
     roots: list[Path] = []
     for steam_root in steam_install_roots():
         userdata = steam_root / "userdata"
-        if not userdata.is_dir():
+        if not _available(userdata, directory=True):
             continue
         try:
-            users = [item for item in userdata.iterdir() if item.is_dir()]
+            users = [item for item in userdata.iterdir() if _available(item, directory=True)]
         except OSError:
             continue
         roots.extend(user / str(app_id) / "remote" for user in users)
@@ -159,7 +177,8 @@ def discover_package_roots(adapter: GameAdapter) -> list[Path]:
     return unique_existing_paths(roots)
 
 
-def discover_save_roots(adapter: GameAdapter, cached_roots: Iterable[Path] = ()) -> list[Path]:
+def discover_save_roots(adapter: GameAdapter, cached_roots: Iterable[Path] = (), *,
+                        on_skip: SkipHandler | None = None) -> list[Path]:
     strategy = adapter.save_discovery
     roots = [
         root
@@ -174,8 +193,8 @@ def discover_save_roots(adapter: GameAdapter, cached_roots: Iterable[Path] = ())
     if strategy.steam_app_id:
         roots.extend(discover_steam_remote_roots(strategy.steam_app_id))
     if strategy.include_xbox_game_save:
-        roots.extend(discover_xbox_game_save_roots())
-    return unique_existing_paths(roots)
+        roots.extend(discover_xbox_game_save_roots(on_skip=on_skip))
+    return unique_existing_paths(roots, on_skip=on_skip)
 
 
 def is_xbox_game_save_root(root: Path) -> bool:

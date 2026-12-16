@@ -1848,7 +1848,14 @@ class CGroupLibraryService(QObject):
 
     def _default_save_roots(self, game_key: str | None = None) -> list[Path]:
         adapter = get_adapter_or_default(game_key)
-        return game_discovery.discover_save_roots(adapter, self._load_cached_roots(adapter.key))
+        return game_discovery.discover_save_roots(adapter, self._load_cached_roots(adapter.key),
+                                                  on_skip=self._log_skipped_root)
+
+    def _log_skipped_root(self, path: Path, exc: OSError) -> None:
+        drive = path.drive if len(path.drive) == 2 and path.drive.endswith(":") else "location"
+        code = getattr(exc, "winerror", None) or exc.errno or 0
+        self.log.append(f"Save discovery: skipped inaccessible {drive} (error {code}).",
+                        "warning", update_status=False)
 
     @classmethod
     def _is_fh4_save_root(cls, root: Path) -> bool:
@@ -1911,19 +1918,19 @@ class CGroupLibraryService(QObject):
                 path = Path(str(value))
             except Exception:
                 continue
-            if path.exists():
-                roots.append(path)
-        return roots
+            roots.append(path)
+        return game_discovery.unique_existing_paths(roots, on_skip=self._log_skipped_root)
 
     def _save_cached_roots(self, roots: list[Path], game_key: str | None = None) -> None:
         unique: list[str] = []
         seen: set[str] = set()
         for root in roots:
-            if not root.exists():
-                continue
             try:
+                if not root.exists():
+                    continue
                 key = str(root.resolve())
-            except OSError:
+            except OSError as exc:
+                self._log_skipped_root(root, exc)
                 continue
             low = key.lower()
             if low in seen:

@@ -11,7 +11,7 @@ import socket
 import ssl
 import tempfile
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -36,6 +36,10 @@ OFFLINE_MAX_AGE = 900
 class TemporaryOutage(Exception):
     """Only raised before a usable response from the public endpoint."""
 
+    def __init__(self, code=0):
+        super().__init__()
+        self.code = code
+
 
 class BuildSourceUnavailable(ValueError):
     """Display-safe failure about the selected installation, not relay availability."""
@@ -47,9 +51,55 @@ class BuildSourceUnavailable(ValueError):
 
 
 class ApprovalIssue(ValueError):
-    def __init__(self, state):
+    def __init__(self, state, code=0):
         super().__init__(state)
         self.state = state
+        self.code = code
+
+
+@dataclass(frozen=True)
+class ApprovalDiagnostic:
+    endpoint: str
+    reason: str
+    http: int = 0
+
+    def message(self):
+        if self.reason == "http":
+            if self.http == 429:
+                return "Too many approval requests. Wait a minute before retrying."
+            return f"The FH6 approval service returned HTTP {self.http}. Try again later."
+        return {
+            "timeout": "The FH6 approval service timed out. Check your connection and retry.",
+            "dns": "Windows could not find the FH6 approval server. Check your connection and retry.",
+            "tls": "KFPS could not verify the secure connection. Check your system clock and network.",
+            "connection": "KFPS could not reach the FH6 approval service. Check your connection and retry.",
+            "storage": "KFPS could not access its local approval files. Check folder permissions and free space.",
+            "disabled": "Online approval checks are disabled. Enable them or use Game saves.",
+        }.get(self.reason, "Could not verify the FH6 approval. Retry or send a problem report with technical details.")
+
+
+def approval_diagnostic(exc, endpoint):
+    """Classify without retaining exception text, URLs, paths or certificate details."""
+    cause = exc.__cause__ or exc
+    code = getattr(cause, "code", 0)
+    if type(code) is int and 400 <= code <= 599:
+        return ApprovalDiagnostic(endpoint, "http", code)
+    reason = cause.reason if isinstance(cause, URLError) else cause
+    if isinstance(reason, ssl.SSLError):
+        kind = "tls"
+    elif isinstance(reason, socket.gaierror):
+        kind = "dns"
+    elif isinstance(reason, TimeoutError):
+        kind = "timeout"
+    elif isinstance(exc, (TemporaryOutage, URLError, ConnectionError)):
+        kind = "connection"
+    elif isinstance(exc, OSError):
+        return ApprovalDiagnostic("cache", "storage")
+    elif isinstance(exc, ApprovalIssue):
+        kind = exc.state
+    else:
+        kind = "unexpected"
+    return ApprovalDiagnostic(endpoint, kind)
 
 
 def _connection_outage(exc):
@@ -199,6 +249,7 @@ class ApprovalClient:
         self.now = now
         self.protect = protect or self._protect
         self.unprotect = unprotect or self._unprotect
+        self.endpoint = "status"
         self.pin = ""
         self._candidate = None
 
@@ -249,8 +300,9 @@ class ApprovalClient:
     def check(self, build):
         self.pin = ""
         self._candidate = None
+        self.endpoint = "status"
         if os.environ.get("KFPS_DISABLE_RTTI_UPDATE", "").strip().lower() in {"1", "on", "yes", "true"}:
-            raise ValueError("Registry checks disabled")
+            raise ApprovalIssue("disabled")
         prior = self._record(build)
         # Retire offline eligibility before consulting the relay. A crash or
         # write-protected receipt must not preserve a subsequently rejected grant.
@@ -268,7 +320,7 @@ class ApprovalClient:
         try:
             code, etag, data = self.get(status_url + urlencode(asdict(build)), conditional, 4096)
             if code in (502, 503, 504):
-                raise TemporaryOutage
+                raise TemporaryOutage(code)
         except TemporaryOutage:
             if prior:
                 _write(self._record_path(build), json.dumps(prior, ensure_ascii=False).encode("utf-8"))
@@ -320,7 +372,7 @@ class ApprovalClient:
         else:
             if code == 304:
                 raise ApprovalIssue("mismatch")
-            raise ApprovalIssue("denied" if code in (401, 403) else "unavailable")
+            raise ApprovalIssue("denied" if code in (401, 403) else "unavailable", code)
 
         profile = self._ensure_profile(build, status, prior)
         self._remember(build, status, profile, etag)
@@ -362,9 +414,12 @@ class ApprovalClient:
         if not profile and prior:
             profile = _exact_profile(build, status, prior["profile"])
         if not profile:
+            self.endpoint = "registry"
             code, _, data = self.get(DEFAULT_RELAY_REMOTE_URL, "", MAX_REGISTRY_BYTES)
+            if code in (502, 503, 504):
+                raise TemporaryOutage(code)
             if code != 200:
-                raise ValueError("Registry unavailable")
+                raise ApprovalIssue("denied" if code in (401, 403) else "unavailable", code)
             profile = read(data)
             if not profile:
                 raise ApprovalIssue("mismatch")

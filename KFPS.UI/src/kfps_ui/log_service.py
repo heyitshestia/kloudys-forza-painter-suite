@@ -71,7 +71,7 @@ class LogService(QObject):
         if self._writer:
             self._writer.append(diagnostic)
 
-    def calibration_event(self, stage, outcome, *, attempt, store, version, step, elapsed_ms):
+    def calibration_event(self, stage, outcome, *, attempt, store, version, step, elapsed_ms, diagnostic=None):
         """Retain bounded support metadata, not request payloads or exception text."""
         if self._closed or stage not in {
                 "import", "export", "identity", "lookup", "wizard", "check", "helper", "transfer", "request"}:
@@ -89,10 +89,19 @@ class LogService(QObject):
             return
         if type(step) is not int or not 0 <= step <= 6 or type(elapsed_ms) is not int:
             return
+        extra = ""
+        if diagnostic is not None and stage == "lookup":
+            if (diagnostic.endpoint in {"status", "registry", "cache", "identity"}
+                    and diagnostic.reason in {"http", "dns", "tls", "connection", "timeout", "storage", "disabled",
+                                              "denied", "invalid", "mismatch", "unavailable", "unexpected"}
+                    and type(diagnostic.http) is int and (diagnostic.http == 0 or 400 <= diagnostic.http <= 599)):
+                extra = f" endpoint={diagnostic.endpoint} reason={diagnostic.reason}"
+                if diagnostic.http:
+                    extra += f" http={diagnostic.http}"
         self._retain_diagnostic(
             f"[{datetime.now().isoformat(timespec='milliseconds')}] FH6 calibration attempt={attempt} "
             f"store={store} version={version} stage={stage} result={outcome} step={step} "
-            f"elapsed_ms={min(max(0, elapsed_ms), 86400000)}")
+            f"elapsed_ms={min(max(0, elapsed_ms), 86400000)}{extra}")
 
     def configure_diagnostics(self, version, mode):
         from .workspace_diagnostics import SCHEMA, clean_event

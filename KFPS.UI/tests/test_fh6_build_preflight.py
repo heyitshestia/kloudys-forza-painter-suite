@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 UI = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(UI / "src"), str(UI.parent)]
@@ -1048,8 +1048,112 @@ class TransferTests(Fixture):
             self.post.assert_not_called()
             self.launch.assert_not_called()
 
+    def test_transient_status_retry_recovers_and_launches_only_once(self):
+        self.get.side_effect = [(503, "", b""), APPROVED, (200, "", REGISTRY)]
+        self.service.exportJson(17)
+        self.finish_check()
+        self.assertEqual(self.get.call_count, 3)
+        self.assertEqual(self.get.call_args_list[0], self.get.call_args_list[1])
+        self.launch.assert_called_once()
+        self.post.assert_not_called()
+        events = self.service.log.calibration_event.call_args_list
+        retry, = [e for e in events if e.args == ("lookup", "retry")]
+        self.assertEqual(retry.kwargs["diagnostic"].http, 503)
+
+    def test_change_during_retry_does_not_query_or_transfer_another_build(self):
+        self.metadata.side_effect = [BUILD, replace(BUILD, storefront="steam")]
+        self.get.side_effect = TemporaryOutage
+        self.service.exportJson(17)
+        self.finish_check()
+        self.assertEqual(self.service.status, "Request changed")
+        self.get.assert_called_once()
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_cancel_stops_retry_before_network_or_transfer(self):
+        from threading import Event
+        started = Event()
+
+        def outage(*args):
+            started.set()
+            raise TemporaryOutage()
+
+        self.get.side_effect = outage
+        self.service.exportJson(17)
+        future = self.service._check
+        self.assertTrue(started.wait(2))
+        self.service.cancelPreflight()
+        self.assertIsNotNone(future.exception(timeout=2))
+        self.service._tick_gate()
+        self.assertEqual(self.service.status, "Cancelled")
+        self.get.assert_called_once()
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_failures_have_safe_reasons_in_ui_and_actual_private_log_bundle(self):
+        import gzip
+        from kfps_ui.log_service import LogService
+        from kfps_ui.support_log_bundle import collect_retained_log_bundle
+
+        log = LogService()
+        self.addCleanup(log.close)
+        self.service.log = log
+        for error, phrase, reason, calls in (
+            (URLError(ssl.SSLError("secret-host")), "secure connection", "tls", 1),
+            (HTTPError("secret-host", 429, "secret-host", {}, None), "Too many", "http http=429", 1),
+            (HTTPError("secret-host", 403, "secret-host", {}, None), "denied", "http http=403", 1),
+            (URLError(socket.gaierror("secret-host")), "could not find", "dns", 2),
+            (URLError(TimeoutError("secret-host")), "timed out", "timeout", 2),
+            (ConnectionRefusedError("secret-host"), "could not reach", "connection", 2),
+            (HTTPError("secret-host", 503, "secret-host", {"Retry-After": "60"}, None),
+             "HTTP 503", "http http=503", 1),
+        ):
+            with self.subTest(reason=reason), patch("kfps_ui.fh6_build_preflight.build_opener") as opener:
+                self.client.get = _get
+                opener.return_value.open.side_effect = error
+                self.service.exportJson(28)
+                self.finish_check()
+                self.assertEqual(self.service.preflightState, "retry")
+                self.assertIn(phrase, self.service.preflightDetail)
+                self.assertNotIn("secret-host", self.service.preflightDetail)
+                self.assertEqual(opener.return_value.open.call_count, calls)
+                self.service.cancelPreflight()
+        text, _ = log.diagnostic_snapshot()
+        _, blob = collect_retained_log_bundle(self.root, session_logs={"app": text})
+        archive = gzip.decompress(blob).decode()
+        for reason in ("tls", "http http=429", "http http=403", "dns", "timeout", "connection", "http http=503"):
+            self.assertIn("endpoint=status reason=" + reason, archive)
+        self.assertIn("stage=lookup result=retry", archive)
+        self.assertNotIn("secret-host", archive)
+        self.assertNotIn(BUILD.exe_sha256, archive)
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_registry_outage_rechecks_status_and_never_uses_a_stale_response(self):
+        self.get.side_effect = [APPROVED, (502, "", b""), APPROVED, (504, "", b"")]
+        self.service.exportJson(18)
+        self.finish_check()
+        self.assertEqual(self.get.call_count, 4)
+        self.assertEqual(self.service.preflightState, "retry")
+        self.assertIn("HTTP 504", self.service.preflightDetail)
+        last = self.service.log.calibration_event.call_args.kwargs["diagnostic"]
+        self.assertEqual((last.endpoint, last.http), ("registry", 504))
+        self.assertFalse(self.client.pin)
+        self.launch.assert_not_called()
+
+    def test_cache_error_is_not_a_server_outage(self):
+        self.get.side_effect = [APPROVED, (200, "", REGISTRY)]
+        with patch("kfps_ui.fh6_build_preflight._write", side_effect=PermissionError("private-path")):
+            self.service.exportJson(19)
+            self.finish_check()
+        self.assertIn("local approval files", self.service.preflightDetail)
+        self.assertNotIn("private-path", self.service.preflightDetail)
+        self.assertEqual(self.get.call_count, 2)
+        self.launch.assert_not_called()
+
     def test_offline_exact_cache_reconnect_revalidates_and_resumes_original_import(self):
-        self.get.side_effect = [APPROVED, (200, "", REGISTRY), TemporaryOutage(), (304, APPROVED[1], b"")]
+        self.get.side_effect = [APPROVED, (200, "", REGISTRY), TemporaryOutage(), TemporaryOutage(),
+                                (304, APPROVED[1], b"")]
         self.client.check(BUILD)
         self.clock.return_value += OFFLINE_MAX_AGE + 1
         src = self.root / "original.json"
