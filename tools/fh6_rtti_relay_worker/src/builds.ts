@@ -72,9 +72,29 @@ export const LIVE_LEASE = `SELECT * FROM (${latest}) WHERE expires_at > unixepoc
 export const COMMUNITY_ROW = `SELECT * FROM community_calibrations WHERE build_key = ?1 AND expires_at > unixepoch()`;
 const COMMUNITY_BUSY = `SELECT expires_at FROM (${COMMUNITY_ROW}) WHERE profile_json IS NULL`;
 
-// Offer one previous revision for a local check, never as an approval. Both
-// sources are bounded and only exact, still-published bindings qualify.
 export async function previousCalibration(db: D1Database, target: Build | XboxPackage) {
+  return selectCalibration(db, target);
+}
+
+// Missing executable metadata cannot authorize a calibration or a lease.
+// Return only a trial suggestion, never a build status or an approval.
+export async function latestTrial(db: D1Database, request: Request): Promise<Response> {
+  const query = new URL(request.url).searchParams;
+  const storefront = query.get("storefront");
+  if (query.size !== 1 || (storefront !== "steam" && storefront !== "xbox")) {
+    return json({ error: "invalid storefront" }, 400);
+  }
+  const trial = await selectCalibration(db, {
+    game: "fh6", storefront, arch: "x64", calibration_schema: "six_step_template_calibration_v1",
+  });
+  if (!trial || trial === "ambiguous") return json({ protocol: 1, state: trial || "unknown" });
+  return json({ protocol: 1, state: "trial", trial });
+}
+
+// Only exact, still-published bindings qualify. An identified target may
+// only try an older revision; an unidentified build gets the newest for its store.
+async function selectCalibration(db: D1Database, target: Build | XboxPackage |
+    Pick<Build, "game" | "storefront" | "arch" | "calibration_schema">) {
   const rows = await db.prepare(`
     SELECT build_key, profile_sha256, 1 AS trusted FROM build_profile_bindings
       JOIN (${REGISTRY_ROWS}) USING (profile_id)
@@ -87,8 +107,8 @@ export async function previousCalibration(db: D1Database, target: Build | XboxPa
     const source = parseCommunityBuild(JSON.parse(row.build_key));
     if (!source || source.storefront !== target.storefront || source.arch !== target.arch ||
         source.game !== target.game || source.calibration_schema !== target.calibration_schema ||
-        ("package_full_name" in source) !== ("package_full_name" in target) ||
-        rank(source.game_build) >= rank(target.game_build)) return [];
+        ("game_build" in target && (("package_full_name" in source) !== ("package_full_name" in target) ||
+          rank(source.game_build) >= rank(target.game_build)))) return [];
     return [{ ...row, source, version: rank(source.game_build) }];
   });
   found.sort((a, b) => b.version.localeCompare(a.version) || b.trusted - a.trusted);

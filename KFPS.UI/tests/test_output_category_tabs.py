@@ -442,6 +442,27 @@ SCRIPT = textwrap.dedent(r'''
                         assert not transfer.preflightState and count.property("text") == "715"
                         launch.assert_not_called()
                         publish.assert_not_called()
+                        from tools.fh6_rtti_calibrator.fh6_build_identity import TrialTarget
+                        from fh6_rtti_registry import PROFILE_PIN_ENV
+                        trial = json.loads(trial_reply(PACKAGE)[2])["trial"]
+                        response = (200, "", json.dumps({"protocol": 1, "state": "trial", "trial": trial}).encode())
+                        with patch("kfps_ui.transfer_service.running_build", return_value=TrialTarget("xbox", ())), \
+                                patch.object(transfer._approval, "get", return_value=response):
+                            for button in ("LiveImport", "LiveExport"):
+                                js(find(button), "click()")
+                                check_gate("")
+                                launch.assert_called_once()
+                                args = launch.call_args.args[1]
+                                assert args[2] == ("import" if button == "LiveImport" else "export")
+                                assert args[args.index("--layer-count") + 1] == "715"
+                                assert "latest Xbox PC calibration" in transfer.liveLog
+                                pin = transfer._process.processEnvironment().value(PROFILE_PIN_ENV)
+                                assert json.loads(pin)["source_only"] is True
+                                transfer._finished(0, QProcess.NormalExit)
+                                app.processEvents()
+                                assert count.property("text") == "715"
+                                launch.reset_mock()
+                            publish.assert_not_called()
                     timer.start(350)
                     target = RunningGameProcess(ADAPTERS["fh5"], 1234, "FH5.exe")
                     with patch("kfps_ui.transfer_service.detect_single_running_game", return_value=target), \

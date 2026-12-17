@@ -1,5 +1,10 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.20
+
+- Getting "FH6 source unavailable"? If KFPS can tell you're on Steam or Xbox but can't read the exact game version, it'll try the latest calibration for your store instead.
+- If that doesn't match, KFPS will try the usual local recovery before giving up. This works for both live imports and exports.
+
 ## 3.2.19
 
 - FH6 updated? You shouldn't have to do the six steps every time. KFPS will check if the previous calibration still works for your Steam or Xbox version first.

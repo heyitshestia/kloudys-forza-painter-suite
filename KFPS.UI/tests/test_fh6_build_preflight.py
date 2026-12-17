@@ -75,6 +75,18 @@ def trial_reply(target, **changes):
     return status("unknown", build=asdict(target), trial=trial)
 
 
+def image_header():
+    header = bytearray(256)
+    header[:2] = b"MZ"
+    struct.pack_into("<I", header, 60, 128)
+    header[128:132] = b"PE\0\0"
+    struct.pack_into("<H", header, 132, 0x8664)
+    struct.pack_into("<H", header, 148, 112)
+    struct.pack_into("<H", header, 152, 0x20B)
+    struct.pack_into("<I", header, 208, BUILD.module_size)
+    return header
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -280,14 +292,7 @@ class ApprovalTests(Fixture):
             self.client.check(BUILD)
 
     def test_metadata_comes_only_from_selected_executable(self):
-        header = bytearray(256)
-        header[:2] = b"MZ"
-        struct.pack_into("<I", header, 60, 128)
-        header[128:132] = b"PE\0\0"
-        struct.pack_into("<H", header, 132, 0x8664)
-        struct.pack_into("<H", header, 148, 112)
-        struct.pack_into("<H", header, 152, 0x20B)
-        struct.pack_into("<I", header, 208, BUILD.module_size)
+        header = image_header()
         package = self.root / "Microsoft.ForteBaseGame_1.2.3.4_x64__8wekyb3d8bbwe"
         package.mkdir()
         path = package / TARGET.process_name
@@ -506,6 +511,222 @@ class TransferTests(Fixture):
         self.assertFalse(self.client.has_exact_cache(target))
         self.assertFalse(self.client.path.exists())
         self.assertFalse(self.client.rejected)
+        self.post.assert_not_called()
+
+    def _steam_trial(self, *, registered=True):
+        self.trial = json.loads(trial_reply(replace(BUILD, storefront="steam"))[2])["trial"]
+        self.latest = (200, "", json.dumps({"protocol": 1, "state": "trial", "trial": self.trial}).encode())
+        self.get.return_value = self.latest
+        self.exe = self.root / "steamapps/common/FH6" / TARGET.process_name
+        self.exe.parent.mkdir(parents=True)
+        self.exe.write_bytes(image_header())
+        self.manifest = self.root / "steamapps/appmanifest_2483190.acf"
+        self.metadata.side_effect = running_build
+        proc = self.enterContext(patch("kfps_ui.fh6_build_preflight.psutil.Process"))
+        proc.return_value.exe.return_value = str(self.exe)
+        self.enterContext(patch.object(identity, "_registered_steam_folder", return_value=registered))
+        self.version = self.enterContext(patch.object(identity, "_file_version", side_effect=ValueError("private")))
+        self.session = self.enterContext(patch("native.process_memory_session", side_effect=AssertionError))
+
+    def test_missing_steam_registration_uses_manifest_for_transfer_only(self):
+        self._steam_trial(registered=False)
+        self.manifest.write_text('"AppState"\n{\n\t"appid"\t"2483190"\n\t"installdir"\t"FH6"\n"Depots"\n{\n}\n}')
+        with self.assertRaises(ValueError):
+            running_build(TARGET)  # No relaxed identification for calibration.
+        src = self.root / "synthetic.json"
+        src.write_text("{}")
+        self.service.jsons.selectedPath = str(src)
+        self.service.importJson(str(src), 25, True)
+        self.finish_check()
+        self.get.assert_called_once()
+        self.assertTrue(self.get.call_args.args[0].endswith("/builds/latest?storefront=steam"))
+        self.session.assert_not_called()  # Validation belongs to the normal transfer, not two lookups.
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[1][2:], [
+            "import", "--game", "fh6", "--pid", "1234", "--layer-count", "25", "--json", str(src), "--clear-unused"])
+        self.assertIn("trying the latest Steam calibration", self.service.liveLog)
+        pin = self.service._process.processEnvironment().value(PROFILE_PIN_ENV)
+        self.assertTrue(json.loads(pin)["source_only"])
+        self.assertNotIn(self.root.name, pin)
+        with patch.dict(os.environ, {PROFILE_PIN_ENV: pin}):
+            profiles, meta = load_runtime_profiles(self.root, {})
+            self.assertEqual(meta["refresh"]["result"], "pinned")
+            self.assertEqual(normalize_profile(profiles[0]), self.trial["profile"])
+            self.assertEqual(profiles[0]["_registry_source"], "transfer_candidate")
+            with self.assertRaises(ValueError):
+                merge_compatible_profile_variants(self.root, PROFILE)
+        self.service._finished(0, QProcess.NormalExit)
+        self.assertFalse(self.client.path.parent.exists())
+        self.post.assert_not_called()
+
+    def test_missing_version_or_failed_digest_tries_latest_for_each_export(self):
+        self._steam_trial()
+        for fail_version in (True, False):
+            self.version.side_effect = ValueError() if fail_version else None
+            self.version.return_value = BUILD.game_build
+            with patch.object(identity, "_stream_sha256", side_effect=OSError("read interrupted")):
+                self.service.exportJson(715)
+                self.finish_check()
+            self.launch.assert_called_once()
+            self.assertEqual(self.launch.call_args.args[1][2:], ["export", "--game", "fh6", "--pid", "1234",
+                                                                 "--layer-count", "715"])
+            self.service._finished(0, QProcess.NormalExit)
+            self.launch.reset_mock()
+        self.assertEqual(self.get.call_count, 2)
+        self.session.assert_not_called()
+        self.assertFalse(self.client.path.parent.exists())
+        self.post.assert_not_called()
+
+    def test_missing_metadata_cannot_override_invalid_store_image_or_permission_failure(self):
+        self._steam_trial(registered=False)
+        for manifest in ('', '"AppState"\n{\n"appid" "2483190"\n"installdir" "Other"\n}',
+                         '"AppState"\n{\n"appid" "111"\n"installdir" "FH6"\n}',
+                         '"AppState"\n{\n"nested"\n{\n"appid" "2483190"\n"installdir" "FH6"\n}\n}'):
+            self.manifest.write_text(manifest)
+            self.service.exportJson(25)
+            self.finish_check()
+            self.assertEqual(self.service.status, "FH6 source unavailable")
+        with patch.object(identity, "_registered_steam_folder", return_value=True):
+            with patch.object(identity, "_package_version", return_value=BUILD.game_build):
+                self.service.exportJson(25)
+                self.finish_check()
+                self.assertEqual(self.service.status, "FH6 source unavailable")
+            with patch.object(identity, "file_handle_stamp", side_effect=PermissionError("private")):
+                self.service.exportJson(25)
+                self.finish_check()
+            self.assertIn("denied", self.service.liveLog)
+            self.exe.write_bytes(b"bad")
+            self.service.exportJson(25)
+            self.finish_check()
+            self.assertEqual(self.service.status, "FH6 source unavailable")
+        self.get.assert_not_called()
+        self.session.assert_not_called()
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_latest_trial_rejects_bad_responses_without_calibration_or_reusing_pin(self):
+        self._steam_trial()
+        source = self.trial["build"]
+        for payload in [
+                {"state": "unknown"}, {"state": "ambiguous"}, {"state": "approved", "trial": self.trial},
+                *({"state": "trial", "trial": {**self.trial, **patches}} for patches in (
+                    {"build": asdict(PACKAGE)}, {"build": {**source, "storefront": "xbox"}},
+                    {"build": {**source, "module_size": BUILD.module_size + 1}}, {"profile": PROFILE},
+                    {"profile_sha256": "0"*64}, {"profile_id": "wrong"}))]:
+            with self.subTest(state=payload["state"]):
+                self.client.pin = "stale"
+                self.get.return_value = (200, "", json.dumps({"protocol": 1, **payload}).encode())
+                self.service.exportJson(25)
+                self.finish_check()
+                self.assertEqual(self.service.preflightState, "retry")
+                self.assertFalse(self.client.pin)
+                self.assertFalse(self.client.rejected)
+                self.service.cancelPreflight()
+        self.assertFalse(self.client.path.parent.exists())
+        self.session.assert_not_called()
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_versionless_xbox_uses_only_xbox_for_both_live_operations(self):
+        exe = self.root / "XboxGames/Forza Horizon 6/Content" / TARGET.process_name
+        exe.parent.mkdir(parents=True)
+        manifest = exe.parent / "MicrosoftGame.config"
+        self.metadata.side_effect = running_build
+        proc = self.enterContext(patch("kfps_ui.fh6_build_preflight.psutil.Process"))
+        proc.return_value.exe.return_value = str(exe)
+        self.enterContext(patch.object(identity, "_registered_package", return_value=None))
+        source = self.root / "input.json"
+        source.write_text("{}")
+        self.service.jsons.selectedPath = str(source)
+        for version, record in (("", PACKAGE), ("1.2.3.4", BUILD)):
+            manifest.write_text(f'<Game><Identity Name="Microsoft.ForteBaseGame" Version="{version}"/></Game>')
+            with self.assertRaises(ValueError):
+                running_build(TARGET)
+            trial = json.loads(trial_reply(record)[2])["trial"]
+            self.get.return_value = (200, "", json.dumps({"protocol": 1, "state": "trial", "trial": trial}).encode())
+            if version:
+                self.service.exportJson(25)
+            else:
+                self.service.importJson(str(source), 25, False)
+            self.finish_check()
+            self.launch.assert_called_once()
+            self.assertIn("latest Xbox PC calibration", self.service.liveLog)
+            self.assertTrue(self.get.call_args.args[0].endswith("/builds/latest?storefront=xbox"))
+            pin = self.service._process.processEnvironment().value(PROFILE_PIN_ENV)
+            with patch.dict(os.environ, {PROFILE_PIN_ENV: pin}):
+                profiles, _ = load_runtime_profiles(self.root, {})
+                self.assertEqual(profiles[0]["_registry_source"], "transfer_candidate")
+                self.assertEqual(normalize_profile(profiles[0]), trial["profile"])
+            self.service._finished(0, QProcess.NormalExit)
+            self.launch.reset_mock()
+        self.assertFalse(self.client.path.parent.exists())
+        self.post.assert_not_called()
+
+    def test_unrelated_or_conflicting_xbox_installation_is_not_a_version_miss(self):
+        exe = self.root / "XboxGames/Forza Horizon 6/Content" / TARGET.process_name
+        exe.parent.mkdir(parents=True)
+        self.metadata.side_effect = running_build
+        with patch("kfps_ui.fh6_build_preflight.psutil.Process") as proc, patch.object(
+                identity, "_registered_package", return_value=self.root):
+            proc.return_value.exe.return_value = str(exe)
+            for name, version in (("OtherGame", ""), ("Microsoft.ForteBaseGame", "1.2.3.4")):
+                (exe.parent / "MicrosoftGame.config").write_text(
+                    f'<Game><Identity Name="{name}" Version="{version}"/></Game>')
+                self.service.exportJson(25)
+                self.finish_check()
+                self.assertEqual(self.service.status, "FH6 source unavailable")
+        self.get.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_transient_version_failure_is_not_a_change_of_game(self):
+        self._steam_trial()
+        self.version.side_effect = [OSError("busy"), BUILD.game_build]
+        with patch.object(identity, "_stream_sha256", side_effect=AssertionError):
+            self.service.exportJson(25)
+            self.finish_check()
+        self.get.assert_called_once()
+        self.launch.assert_called_once()
+        self.assertIn("latest Steam calibration", self.service.liveLog)
+        self.post.assert_not_called()
+
+    def test_cancel_during_latest_lookup_discards_late_response(self):
+        from threading import Event
+        entered, resume = Event(), Event()
+        self._steam_trial()
+
+        def delayed(*args):
+            entered.set()
+            resume.wait(2)
+            return self.latest
+
+        self.get.side_effect = delayed
+        self.service.exportJson(25)
+        future = self.service._check
+        try:
+            self.assertTrue(entered.wait(2))
+            self.service.cancelPreflight()
+        finally:
+            resume.set()
+        future.exception(timeout=3)
+        self.service._tick_gate()
+        self.assertFalse(self.client.pin)
+        self.assertFalse(self.client.path.parent.exists())
+        self.launch.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_changed_image_during_latest_trial_cannot_launch(self):
+        self._steam_trial()
+
+        def changed(*args):
+            self.exe.write_bytes(image_header() + b"changed")
+            return self.latest
+
+        self.get.side_effect = changed
+        self.service.exportJson(25)
+        self.finish_check()
+        self.assertEqual(self.service.status, "Request changed")
+        self.assertFalse(self.client.pin)
+        self.launch.assert_not_called()
         self.post.assert_not_called()
 
     def test_previous_steam_revision_still_works_with_new_executable_and_size(self):

@@ -51,6 +51,14 @@ class XboxPackage:
             raise ValueError("Invalid FH6 Xbox package identity")
 
 
+@dataclass(frozen=True)
+class TrialTarget:
+    """Local transfer identity only. Never serialize this as a build or a cache key."""
+    storefront: str
+    stamp: tuple
+    game_build = "unknown"
+
+
 def _image_metadata(stream):
     dos = stream.read(64)
     if len(dos) != 64 or dos[:2] != b"MZ":
@@ -93,7 +101,7 @@ def _registered_package(full_name):
     return Path(path.value) if not get_path(full_name, ctypes.byref(length), path) else None
 
 
-def _package_version(path, *, fh6_only=False):
+def _package_version(path, *, fh6_only=False, allow_trial=False):
     # Verify the exact Microsoft package registration, not a folder-name guess.
     for folder in path.parents[:4]:
         if folder == folder.parent or folder.name.lower() in ("steamapps", "xboxgames", "windowsapps", "common"):
@@ -115,6 +123,11 @@ def _package_version(path, *, fh6_only=False):
                     package = identity.get("Name", "")
                     if fh6_only and identity.get("ProcessorArchitecture", "x64").casefold() != "x64":
                         return ""
+                    if fh6_only and allow_trial and folder == path.parent:
+                        if package.casefold() != "microsoft.fortebasegame":
+                            return ""
+                        if not re.fullmatch(VERSION_RE, version) or max(map(int, version.split("."))) > 65535:
+                            return TrialTarget("xbox", (path, manifest, hashlib.sha256(data).digest()))
                     if re.fullmatch(VERSION_RE, version) and re.fullmatch("[A-Za-z0-9.-]{1,128}", package):
                         name = f"{package}_{version}_x64__8wekyb3d8bbwe"
                         break
@@ -125,17 +138,23 @@ def _package_version(path, *, fh6_only=False):
             registered = _registered_package(name)
             if registered and registered.resolve(strict=True) == folder.resolve(strict=True):
                 return version
+            if not registered and fh6_only and allow_trial:
+                # The FH6 package family is known, but Windows couldn't confirm
+                # its full version. Do not infer the version from the directory.
+                return TrialTarget("xbox", (path, name))
     return ""
 
 
-def xbox_package_for(path):
+def xbox_package_for(path, *, allow_trial=False):
     """Match the selected game's executable to the registered FH6 package root."""
     path = Path(path)
     if not path.is_absolute() or path.name.casefold() != "forzahorizon6.exe":
         return None
     if any(p.name.casefold() == "steamapps" for p in path.parents):
         return None
-    version = _package_version(path, fh6_only=True)
+    version = _package_version(path, fh6_only=True, allow_trial=allow_trial)
+    if isinstance(version, TrialTarget):
+        return version
     if not version:
         return None
     return XboxPackage("fh6", version, "xbox", "x64", SCHEMA,
@@ -170,13 +189,52 @@ def _registered_steam_folder(folder):
     return False
 
 
-def _store_version(path):
+def _steam_manifest_matches(folder):
+    # Steam's library-local manifest is independent of the Windows uninstall
+    # entry. Only use the top-level AppState fields, never a nested depot ID.
+    manifest = folder.parent.parent / "appmanifest_2483190.acf"
+    try:
+        with manifest.open("rb") as stream:
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            return False
+        text = data.decode("utf-8-sig")
+    except (OSError, UnicodeError):
+        return False
+    if not re.match(r'^\s*"AppState"\s*\{', text):
+        return False
+    fields = text.split("{", 1)[1].split("{", 1)[0].split("}", 1)[0]
+    ids = re.findall(r'(?im)^[ \t]*"appid"[ \t]+"([^"\r\n]*)"[ \t]*\r?$', fields)
+    names = re.findall(r'(?im)^[ \t]*"installdir"[ \t]+"([^"\r\n]*)"[ \t]*\r?$', fields)
+    return ids == ["2483190"] and len(names) == 1 and names[0].casefold() == folder.name.casefold()
+
+
+def _store_version(path, *, allow_trial=False):
     xbox = _package_version(path)
-    steam = any(p.parent.name.casefold() == "common" and p.parent.parent.name.casefold() == "steamapps"
-                and _registered_steam_folder(p) for p in path.parents)
-    if bool(xbox) == steam:
-        raise ValueError("Missing or conflicting storefront registration")
-    return ("xbox", xbox) if xbox else ("steam", _file_version(path))
+    folder = next((p for p in path.parents if p.parent.name.casefold() == "common"
+                   and p.parent.parent.name.casefold() == "steamapps"), None)
+    if xbox:
+        if folder is not None:
+            raise ValueError("Conflicting storefront registration")
+        return "xbox", xbox
+    if folder is None:
+        raise ValueError("Missing storefront registration")
+    try:
+        registered = _registered_steam_folder(folder)
+    except OSError:
+        if not allow_trial:
+            raise
+        registered = False
+    if not registered:
+        if allow_trial and _steam_manifest_matches(folder):
+            return "steam", None
+        raise ValueError("Missing storefront registration")
+    try:
+        return "steam", _file_version(path)
+    except (OSError, ValueError):
+        if not allow_trial:
+            raise
+        return "steam", None
 
 
 def file_handle_stamp(stream):
@@ -211,23 +269,38 @@ class FileIdentityReader:
     def __init__(self):
         self.last = None
 
-    def read(self, path, schema, cancelled=None):
+    def read(self, path, schema, cancelled=None, *, allow_trial=False, recheck_trial=False):
         path = Path(path).resolve(strict=True)
         with path.open("rb") as stream:
             stamp = (path, file_handle_stamp(stream))
             arch, size = _image_metadata(stream)
-            store, version = _store_version(path)
+            store, version = _store_version(path, allow_trial=allow_trial)
+            if not MIN_MODULE_SIZE <= size <= MAX_MODULE_SIZE:
+                raise ValueError("Invalid executable size")
             # Same-size writes can share a filesystem clock tick even on NTFS.
             # Never cache a digest made in that window, even for later use.
             settled = time_ns() - stamp[1][-1] >= 2_000_000_000
             cached = self.last
-            if settled and cached and cached[0] == stamp:
+            # Recheck the same file and store even if version resources have
+            # become readable since the lookup. Don't retry a full failed hash.
+            if version is None or (allow_trial and recheck_trial and store == "steam"):
+                digest = None
+            elif settled and cached and cached[0] == stamp:
                 digest = cached[1]
             else:
-                digest = _stream_sha256(stream, cancelled)
+                try:
+                    digest = _stream_sha256(stream, cancelled)
+                except PermissionError:
+                    raise
+                except OSError:
+                    if not allow_trial or store != "steam":
+                        raise
+                    digest = None
             with path.open("rb") as current:
                 if file_handle_stamp(stream) != stamp[1] or file_handle_stamp(current) != stamp[1]:
                     raise ValueError("Executable changed during build verification")
+            if digest is None:
+                return TrialTarget("steam", (*stamp, size))
             build = Build("fh6", version, size, store, arch, schema, digest)
             self.last = (stamp, digest) if settled else None
             return build

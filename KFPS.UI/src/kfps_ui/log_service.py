@@ -78,7 +78,7 @@ class LogService(QObject):
             return
         if outcome not in {
                 "started", "cancelled", "declined", "changed", "retry", "waiting", "unknown", "approved",
-                "compatible", "stale",
+                  "compatible", "candidate", "stale",
                 "community", "last_known", "cached_offline", "denied", "unavailable", "in_progress", "source",
                 "mismatch", "invalid", "ambiguous", "setup_failed", "incomplete", "access_denied",
                 "busy", "conflict", "upload_failed", "shared", "duplicate", "already_published",
@@ -95,7 +95,7 @@ class LogService(QObject):
             if (diagnostic.endpoint in {"status", "registry", "cache", "identity", "trial"}
                     and diagnostic.reason in {"http", "dns", "tls", "connection", "timeout", "storage", "disabled",
                                               "denied", "invalid", "mismatch", "unavailable", "unexpected", "inconclusive",
-                                              "access_denied"}
+                                                "access_denied", "no_trial"}
                     and type(diagnostic.http) is int and (diagnostic.http == 0 or 400 <= diagnostic.http <= 599)):
                 extra = f" endpoint={diagnostic.endpoint} reason={diagnostic.reason}"
                 if diagnostic.http:

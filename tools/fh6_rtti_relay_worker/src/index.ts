@@ -1,7 +1,7 @@
 import { communityOperation } from "./community";
 import { authenticateAdmin } from "./admin_auth";
 import {
-  authFailure, buildStatus, callerStatus, CALLER_STATUS, isUuid, leaseOperation,
+  authFailure, buildStatus, callerStatus, CALLER_STATUS, isUuid, latestTrial, leaseOperation,
   EVICT_BINDINGS, LIVE_LEASE, parseBuild, PUBLISHED_BUILD, REGISTRY_ROWS, RETRY_WINDOW, type Caller,
 } from "./builds";
 import { dispatchPendingGithubSync, prepareGithubSyncOutbox } from "./github_sync";
@@ -505,6 +505,7 @@ export default {
       }
       if (request.method === "POST" && path === "/v1/enroll") return enroll(env, request);
       if (request.method === "GET" && path === "/v1/builds/status") return await buildStatus(env.DB, request);
+      if (request.method === "GET" && path === "/v1/builds/latest") return await latestTrial(env.DB, request);
       const community = /^\/v1\/builds\/community\/(acquire|renew|release|submit)$/.exec(path);
       if (request.method === "POST" && community) {
         // Keep cancellation and renewal available even when new claims are throttled.

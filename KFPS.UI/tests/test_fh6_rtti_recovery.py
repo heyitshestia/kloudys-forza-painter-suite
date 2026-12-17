@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -17,8 +18,10 @@ sys.path.insert(0, str(ROOT))
 import fh6_probe  # noqa: E402
 from game_adapters import get_adapter  # noqa: E402
 from fh6_rtti_registry import (  # noqa: E402
+    PROFILE_PIN_ENV,
     empty_registry,
     normalize_profile,
+    load_runtime_profiles,
     refresh_runtime_registry,
     registry_with_profile,
 )
@@ -534,6 +537,63 @@ class Fh6RttiRecoveryTests(unittest.TestCase):
         self.assertFalse(payload.get("authoritative_no_match", False))
         layout.assert_not_called()
         broad_count.assert_not_called()
+
+    def test_unversioned_suggestion_tries_first_then_revalidates_one_local_result(self):
+        suggested = normalize_profile({**recovery_profile(), "game_build": "3.10.0.0", "evidence": {
+            "workflow": "six_step_template_calibration", "confidence": "high", "scan_count": 6,
+            "distinct_counts": [3000, 2997, 2994, 2991, 2988, 2985]}})
+        digest = hashlib.sha256(json.dumps(suggested, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        pin = {"profile": suggested, "profile_id": suggested["profile_id"], "profile_sha256": digest,
+               "build": {"game": "fh6", "game_build": suggested["game_build"], "storefront": "steam",
+                         "module_size": suggested["module_size"], "arch": "x64", "exe_sha256": "a" * 64,
+                         "calibration_schema": "six_step_template_calibration_v1"}}
+        derived = {**recovery_profile("22345678901234"), "_registry_source": "local_recovery_candidate"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.dict(os.environ, {PROFILE_PIN_ENV: json.dumps(pin)}), self.assertRaises(ValueError):
+                merge_compatible_profile_variants(root, derived)  # Exact jobs remain pinned.
+            with patch.dict(os.environ, {PROFILE_PIN_ENV: json.dumps({**pin, "source_only": True})}):
+                initial, _ = load_runtime_profiles(root, {}, downloader=lambda *_: self.fail("unexpected download"))
+                self.assertEqual([suggested], [normalize_profile(p) for p in merge_local_profiles(root, initial)])
+                profile, aliases = merge_compatible_profile_variants(root, derived)
+                self.assertEqual((profile, aliases), (derived, []))
+                for purpose in ("export", "import"):
+                    engine = LiveMemoryLocatorEngine(root)
+                    recovery = {"status": "derived", "publication": "disabled", "profile": dict(profile)}
+                    with patch.object(engine, "_process_identity", return_value=self.identity()), patch.object(
+                        engine, "_fast_locate", side_effect=[
+                            (initial_no_profile_payload(), {"name": "profile_locator", "status": "no_match"}),
+                            (located_payload(profile["profile_id"]), {"name": "profile_locator", "status": "located"}),
+                        ]
+                    ) as fast, patch.object(engine, "_recover_fh6_profile", return_value=recovery) as recover:
+                        report = engine.locate(self.request(root, purpose))
+                    self.assertEqual(report["outcome"]["status"], "located")
+                    recover.assert_called_once()
+                    self.assertEqual(fast.call_count, 2)
+                    self.assertEqual(fast.call_args.kwargs["calibrated_profiles"], [profile])
+                    self.assertEqual(load_local_profiles(root)[0][0]["profile_id"], profile["profile_id"])
+
+    def test_inconsistent_recovery_or_ownership_refusal_never_selects_another_group(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            engine = LiveMemoryLocatorEngine(root)
+            for refused in (False, True):
+                first = initial_no_profile_payload()
+                if refused:
+                    first.update(refused=True, refusal_reason="Not exportable")
+                with patch.object(engine, "_process_identity", return_value=self.identity()), patch.object(
+                    engine, "_fast_locate", side_effect=[
+                        (first, {"name": "profile_locator", "status": "no_match"}),
+                        (located_payload("wrong"), {"name": "profile_locator", "status": "located"}),
+                    ]
+                ) as fast, patch.object(engine, "_recover_fh6_profile", return_value={
+                    "status": "derived", "publication": "disabled", "profile": recovery_profile(),
+                }) as recover, patch.object(engine, "_research_locate", side_effect=AssertionError):
+                    report = engine.locate(self.request(root))
+                self.assertEqual(report["outcome"]["status"], "refused" if refused else "no_match")
+                self.assertEqual(recover.call_count, 0 if refused else 1)
+                self.assertEqual(fast.call_count, 1 if refused else 2)
+                self.assertFalse(local_registry_path(root).exists())
 
     def test_failed_recovery_is_one_shot_and_never_persists(self):
         with tempfile.TemporaryDirectory() as temp:

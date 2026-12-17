@@ -29,7 +29,7 @@ checked by the client against the observed game, not inferred from a version.
 The relay does not attest package installation or replace local validation.
 
 Never infer equality of executables, stores or schemas from a version/size
-match. Missing identity evidence means no lookup, approval or acquisition.
+match. Missing build identity means no exact lookup, approval or acquisition.
 
 Every status 200 has `{protocol:1, build, state}` with the full identity:
 
@@ -57,6 +57,29 @@ encoding is `json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_a
 Use the wire profile, without filling, discarding or transforming fields.
 Different stores may independently bind the same ID and digest. A unique
 version/size in the registry (or matching the digest alone) is never proof.
+
+### Live transfer when the version cannot be established
+
+`GET /v1/builds/latest?storefront=steam` (or `xbox`) is a read-only suggestion,
+not an exact status. Deploy the Worker before the desktop client. No migration
+is needed beyond 0006. Earlier clients continue to use `/v1/builds/status`.
+
+The client must still recognize the selected FH6 process and its storefront.
+No version, executable path, user data or guessed build key is sent. The
+response is `{protocol:1,state:"trial",trial:{build,profile,profile_id,profile_sha256}}`
+or a bare `unknown` or `ambiguous` state with protocol 1. Rank current bindings
+and unexpired community results by numeric build version within that store,
+preferring enrolled results at equal versions. This includes Xbox package and
+Xbox executable records as suggestions only. Do not mix their exact keys.
+Do not use unbound legacy profiles, expired entries or disputed revisions.
+
+Validate the source tuple, digest and six-step evidence. Mark it source-only
+for one job, recheck the selected process and input, and let the normal live
+validator try that candidate first. An actual miss can use the existing local
+recovery pass. A locally derived result must independently pass exact
+revalidation before use; a refusal is terminal. Do not create a build approval,
+stale marker, lease, upload or outage receipt for an unknown build. A service
+error, bad reply or ambiguous source is not a local compatibility miss.
 
 ### Checking a previous calibration locally (migration 0006)
 

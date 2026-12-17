@@ -87,6 +87,13 @@ def merge_compatible_profile_variants(
     profile = normalize_profile(dict(raw_profile))
     pinned = pinned_runtime_profile()
     if pinned is not None:
+        # A versionless job pins only the first suggestion. Keep a locally
+        # derived result isolated for the engine's normal exact revalidation;
+        # never merge unrelated cached variants into this transfer.
+        if (pinned["_registry_source"] == "transfer_candidate"
+                and raw_profile.get("_registry_source") == "local_recovery_candidate"
+                and profile["evidence"]["workflow"] == "organic_live_transfer_recovery"):
+            return {**profile, "_registry_source": "local_recovery_candidate"}, []
         if normalize_profile(pinned) != profile:
             raise ValueError("The transfer is pinned to a different profile revision.")
         return pinned, []

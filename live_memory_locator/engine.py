@@ -391,6 +391,12 @@ class LiveMemoryLocatorEngine:
                             "The recovered FH6 profile did not pass exact revalidation and was not saved.",
                             flush=True,
                         )
+                        if not retry_payload.get("refused") and not retry_payload.get("no_match"):
+                            retry_payload = {
+                                "no_match": True,
+                                "authoritative_no_match": True,
+                                "failure_reason": "The recovered FH6 profile did not pass exact revalidation.",
+                            }
                     fast_payload = retry_payload
             else:
                 fast_payload = {

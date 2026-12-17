@@ -73,6 +73,13 @@ beforeEach(async () => {
 });
 
 describe("FH6 RTTI relay", () => {
+  const latest = async (storefront: "steam" | "xbox") => {
+    const response = await SELF.fetch("https://rtti.test/v1/builds/latest?storefront=" + storefront);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    return response.json();
+  };
+
   it("offers a prior calibration for a local check only, with build-specific advisory reporting", async () => {
     const make = (game_build: string) => ({
       game: "fh6", storefront: "xbox", game_build, arch: "x64",
@@ -97,6 +104,8 @@ describe("FH6 RTTI relay", () => {
       expect(await post("submit",version,{profile})).toBe("shared");
     }
     const target = make("3.11.0.0");
+    expect(await latest("xbox")).toMatchObject({protocol:1, state:"trial", trial:{build:make("3.12.0.0")}});
+    expect(await latest("steam")).toEqual({protocol:1, state:"unknown"});
     expect((await status(target,false)).trial).toBeUndefined();
     expect((await status(make("3.8.0.0"))).trial).toBeUndefined();
     const { package_full_name, ...base } = target;
@@ -154,6 +163,7 @@ describe("FH6 RTTI relay", () => {
     }
     const target = make("c", "3.399.0.0");
     expect(await status(target)).toEqual({protocol:1, build:target, state:"ambiguous"});
+    expect(await latest("steam")).toEqual({protocol:1, state:"ambiguous"});
     expect(await status(make("a", "3.398.92.0"))).toMatchObject({state:"community"});
   });
 
@@ -206,6 +216,8 @@ describe("FH6 RTTI relay", () => {
     next.set("exe_sha256", "d".repeat(64));
     const offer = await SELF.fetch("https://rtti.test/v1/builds/status?" + next, {headers: {"X-KFPS-Local-Trial":"1"}});
     expect(await offer.json()).toMatchObject({state:"unknown",trial:{build,profile}});
+    expect(await latest("steam")).toMatchObject({protocol:1, state:"trial", trial:{build,profile}});
+    expect(await latest("xbox")).toEqual({protocol:1, state:"unknown"});
     next.set("storefront","xbox");
     expect(await (await SELF.fetch("https://rtti.test/v1/builds/status?" + next,
       {headers: {"X-KFPS-Local-Trial":"1"}})).json()).not.toHaveProperty("trial");

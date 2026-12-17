@@ -498,14 +498,19 @@ def pinned_runtime_profile():
                 or hashlib.sha256(wire.encode("utf-8")).hexdigest() != record["profile_sha256"]
                 or not isinstance(build, dict)):
             raise ValueError
-        if is_xbox_package(build):
+        source_only = record.get("source_only", False)
+        if type(source_only) is not bool or (source_only and set(record) != {
+                "build", "profile_id", "profile_sha256", "profile", "source_only"}):
+            raise ValueError
+        package = is_xbox_package(build)
+        if package or source_only:
             evidence = p["evidence"]
             if (p["game_build"] != build["game_build"] or p["game"] != build["game"]
                     or evidence["workflow"] != "six_step_template_calibration"
                     or evidence["confidence"] not in ("high", "very_high") or evidence["scan_count"] < 6
                     or tuple(evidence["distinct_counts"]) != EXPECTED_CALIBRATION_COUNTS):
                 raise ValueError
-        elif (set(build) != {"game", "game_build", "module_size", "storefront", "arch", "calibration_schema", "exe_sha256"}
+        if not package and (set(build) != {"game", "game_build", "module_size", "storefront", "arch", "calibration_schema", "exe_sha256"}
                 or any(p[key] != build[key] for key in ("game", "game_build", "module_size"))
                 or type(build["module_size"]) is not int or build["storefront"] not in ("steam", "xbox")
                 or build["arch"] != "x64" or build["calibration_schema"] != "six_step_template_calibration_v1"
@@ -515,7 +520,7 @@ def pinned_runtime_profile():
             raise ValueError
     except (ValueError, KeyError, TypeError) as exc:
         raise RegistryError("Invalid transfer profile pin; no fallback is permitted.") from exc
-    return {**p, "_registry_source": "transfer_pin"}
+    return {**p, "_registry_source": "transfer_candidate" if source_only else "transfer_pin"}
 
 
 def load_runtime_profiles(

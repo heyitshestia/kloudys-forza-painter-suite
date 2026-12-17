@@ -28,7 +28,7 @@ from .fh6_build_preflight import (
 from .json_service import JsonService
 from .log_service import LogService
 from .lifecycle import discard_queued_events
-from tools.fh6_rtti_calibrator.fh6_build_identity import file_handle_stamp
+from tools.fh6_rtti_calibrator.fh6_build_identity import TrialTarget, file_handle_stamp
 from .fh6_calibration import Calibration
 from . import fh6_admin
 
@@ -315,7 +315,7 @@ class TransferService(QObject):
 
     def _lookup(self, pending, expected_build, cancelled):
         pending.verify()
-        build = running_build(pending.target, cancelled)
+        build = running_build(pending.target, cancelled, transfer=True, previous=expected_build)
         if expected_build is not None and build != expected_build:
             raise _ChangedRequest
         if cancelled.is_set():
@@ -323,7 +323,10 @@ class TransferService(QObject):
 
         def recheck():
             pending.verify()
-            if cancelled.is_set() or running_build(pending.target, cancelled) != build or cancelled.is_set():
+            if cancelled.is_set():
+                raise _ChangedRequest
+            current = running_build(pending.target, cancelled, transfer=True, previous=build)
+            if current != build or cancelled.is_set():
                 raise _ChangedRequest
 
         # Retry only the read-only approval lookup. Never replay a transfer,
@@ -343,7 +346,7 @@ class TransferService(QObject):
                     retried = problem
                     continue
                 if isinstance(exc, ApprovalIssue):
-                    state = "unavailable" if exc.state == "disabled" else exc.state
+                    state = "unavailable" if exc.state in ("disabled", "no_trial") else exc.state
                 else:
                     state = "cached_offline" if self._approval.has_exact_cache(build) else "unavailable"
                 return build, state, "", retried, problem
@@ -353,8 +356,12 @@ class TransferService(QObject):
             except ApprovalIssue as exc:
                 endpoint = "cache" if exc.state == "storage" else "trial"
                 return build, "unavailable", "", retried, ApprovalDiagnostic(endpoint, exc.state)
-        elif state in ("approved", "community", "last_known", "unknown", "in_progress"):
-            recheck()
+        elif state in ("approved", "community", "candidate", "last_known", "unknown", "in_progress"):
+            try:
+                recheck()
+            except Exception:
+                self._approval.pin = ""
+                raise
         return build, state, self._approval.pin, retried, None
 
     def _tick_gate(self):
@@ -391,11 +398,13 @@ class TransferService(QObject):
             problem = ApprovalDiagnostic("identity", "unexpected")
 
         self._trace_build = self._build
+        if isinstance(self._build, TrialTarget):
+            self._trace("identity", "unverified")
         if retried:
             self._trace("lookup", "retry", diagnostic=retried)
         self._trace("lookup", state, diagnostic=problem)
         missing = state in ("unknown", "stale")
-        if (state in ("approved", "community", "last_known", "compatible") and pin) or (missing and self._gate == "handoff_check"):
+        if (state in ("approved", "community", "candidate", "last_known", "compatible") and pin) or (missing and self._gate == "handoff_check"):
             pending = self._pending_transfer
             if not self._request_unchanged():
                 return
@@ -410,6 +419,7 @@ class TransferService(QObject):
                           else "An exact transfer profile is available.")
                 self._gate_message(detail + " Resume the original transfer or cancel.")
                 return
+            store = "Steam" if self._build.storefront == "steam" else "Xbox PC"
             self._reset_gate()
             self._community_job = state == "community"
             status = pending.status
@@ -419,6 +429,8 @@ class TransferService(QObject):
                 status += " (checking community calibration)"
             if state == "compatible":
                 status += " (previous calibration verified locally)"
+            if state == "candidate":
+                status += f" (version unavailable; trying the latest {store} calibration, then local recovery if needed)"
             args = list(pending.args)
             if pending.source:
                 args[args.index("--json") + 1] = str(pending.source_stamp[0])
@@ -748,7 +760,7 @@ class TransferService(QObject):
             self.log.append("A transfer job is already running.")
             return
         if self._game_argument(args) == "fh6" and not pin:
-            self._end_gate("Live transfer blocked", "An exact transfer profile is required.")
+            self._end_gate("Live transfer blocked", "A validated transfer profile is required.")
             return
         bridge = self.paths.ui_root / "bridges" / "transfer_bridge.py"
         self._gate_detail = ""
@@ -795,8 +807,8 @@ class TransferService(QObject):
         env.insert("PYTHONUTF8", "1")
         env.insert("KFPS_APP_ROOT", str(self.paths.app_root))
         if self._game_argument(args) == "fh6":
-            # This job's exact profile was just revalidated. A second registry
-            # refresh in the child could reorder it before the unchanged locator.
+            # Use only the selected source. A second registry refresh in the
+            # child could reorder it before the local compatibility checks.
             env.insert("KFPS_DISABLE_RTTI_UPDATE", "1")
         force_this_transfer = (
             not pinned and self._force_fh6_recovery_pending and self._game_argument(args) == "fh6"

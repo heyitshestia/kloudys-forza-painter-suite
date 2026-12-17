@@ -423,6 +423,62 @@ const community = (action, token, profile, identity = build) =>
 const token1 = "1".repeat(64), token2 = "2".repeat(64);
 const { normalizeProfile } = await import("../src/registry.ts");
 
+const latestPath = "/v1/builds/latest?storefront=steam";
+const latest = async () => ok(await call(latestPath));
+
+test("latest is a read-only Steam trial, not an exact status or a public reservation", async () => {
+  for (const suffix of ["", "?storefront=other", "?storefront=steam&storefront=steam", "?storefront=steam&extra=1"]) {
+    assert.equal((await call("/v1/builds/latest" + suffix)).status, 400);
+  }
+  assert.equal((await call(latestPath, {})).status, 404);
+  assert.deepEqual(await latest(), { protocol: 1, state: "unknown" });
+  const h = await helper("registered");
+  await ok(await submit(h)); // Unbound legacy profiles have no storefront.
+  assert.equal((await latest()).state, "unknown");
+  const { lease_id } = await ok(await lease(h, "acquire"));
+  assert.equal((await latest()).state, "unknown");
+  await ok(await submit(h, sample, lease_id));
+  const response = await call(latestPath);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const result = await ok(response);
+  const { profile_id, profile_sha256 } = await ok(await status());
+  const profile = (await ok(await call("/v1/RTTI.dat"))).profiles.find(p => p.profile_id === profile_id);
+  assert.deepEqual(result, { protocol: 1, state: "trial", trial: { build, profile_id, profile_sha256, profile } });
+  assert.equal(scalar("SELECT COUNT(*) FROM community_calibrations"), 0);
+  assert.equal(scalar("SELECT COUNT(*) FROM build_lease_events"), 2);
+});
+
+test("latest ranks numeric Steam versions, rejects ties, ignores Xbox, busy and expired entries", async () => {
+  const share = async (identity, update_code) => {
+    await ok(await community("acquire", token1, undefined, identity));
+    const profile = await normalizeProfile({ ...sample, game_build: identity.game_build, update_code }, true);
+    await ok(await community("submit", token1, profile, identity));
+  };
+  await share({ ...xbox, game_build: "9.0.0.0" }, "Xbox");
+  assert.equal((await latest()).state, "unknown");
+  const latestXbox = async () => ok(await call("/v1/builds/latest?storefront=xbox"));
+  assert.equal((await latestXbox()).trial.profile.update_code, "Xbox");
+  const pkg = { game: "fh6", game_build: "10.0.0.0", storefront: "xbox", arch: "x64",
+    calibration_schema: build.calibration_schema, package_full_name: "Microsoft.ForteBaseGame_10.0.0.0_x64__8wekyb3d8bbwe" };
+  await share(pkg, "package");
+  assert.deepEqual((await latestXbox()).trial.build, pkg);
+  assert.equal((await latest()).state, "unknown");
+  const recent = { ...build, game_build: "3.10.0.0" };
+  await share(recent, "new");
+  await share({ ...build, game_build: "3.9.0.0" }, "old");
+  await ok(await community("acquire", token2, undefined, build));
+  const result = await latest();
+  assert.deepEqual(result.trial.build, recent);
+  assert.equal(result.trial.profile.update_code, "new");
+  assert.equal((await ok(await lookup(recent, { "X-KFPS-Local-Trial": "1" }))).state, "community");
+  await share({ ...recent, exe_sha256: "c".repeat(64) }, "disputed");
+  assert.deepEqual(await latest(), { protocol: 1, state: "ambiguous" });
+  sql.exec("UPDATE community_calibrations SET expires_at=0 WHERE json_extract(build_key, '$.game_build')='3.10.0.0'");
+  assert.equal((await latest()).trial.profile.update_code, "old");
+  sql.exec("UPDATE community_calibrations SET expires_at=0");
+  assert.equal((await latest()).state, "unknown");
+});
+
 test("public race, replay and non-owner cancellation never expose credentials or grant two runs", async () => {
   const grant = await ok(await community("acquire", token1));
   assert.equal(grant.state, "leased");

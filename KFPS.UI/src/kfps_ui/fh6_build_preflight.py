@@ -25,7 +25,9 @@ from fh6_rtti_registry import (
     DEFAULT_RELAY_REMOTE_URL, MAX_REGISTRY_BYTES, MIN_MODULE_SIZE, MAX_MODULE_SIZE,
     normalize_profile, parse_registry_bytes,
 )
-from tools.fh6_rtti_calibrator.fh6_build_identity import Build, FileIdentityReader, SCHEMA, XboxPackage, xbox_package_for
+from tools.fh6_rtti_calibrator.fh6_build_identity import (
+    Build, FileIdentityReader, SCHEMA, TrialTarget, XboxPackage, xbox_package_for,
+)
 
 from .fh6_calibration import complete_profile
 
@@ -76,6 +78,7 @@ class ApprovalDiagnostic:
             "connection": "KFPS could not reach the FH6 approval service. Check your connection and retry.",
             "storage": "KFPS could not access its local approval files. Check folder permissions and free space.",
             "disabled": "Online approval checks are disabled. Enable them or use Game saves.",
+            "no_trial": "KFPS couldn't identify the exact build and there's no published calibration for this store. Retry later or use Game saves.",
             "access_denied": "Windows denied access to FH6. Start the game and KFPS with the same permissions, or use Game saves. Nothing was marked out of date.",
             "inconclusive": "KFPS couldn't check the previous calibration. Wait for FH6 to finish loading and retry. Nothing was marked out of date.",
         }.get(self.reason, "Could not verify the FH6 approval. Retry or send a problem report with technical details.")
@@ -113,7 +116,7 @@ def _connection_outage(exc):
                                                    10050, 10051, 10065})
 
 
-def running_build(target, cancelled=None):
+def running_build(target, cancelled=None, *, transfer=False, previous=None):
     """Only ask for the executable path of the PID already selected by the UI."""
     if target.adapter.key != "fh6":
         raise ValueError("Not an FH6 target")
@@ -123,21 +126,30 @@ def running_build(target, cancelled=None):
         raise BuildSourceUnavailable("Windows did not provide the selected game's executable path. "
                                     "Use a supported offline transfer instead; no build was verified.",
                                      reason="access_denied") from None
-    if not path.is_absolute() or path.name.casefold() != target.process_name.casefold():
+    if (not path.is_absolute() or path.name.casefold() != target.process_name.casefold()
+            or path.name.casefold() not in {name.casefold() for name in target.adapter.process_names}):
         raise ValueError("Selected executable changed")
     parts = {p.casefold() for p in path.parts}
     store = "xbox" if parts & {"windowsapps", "xboxgames"} else "steam" if "steamapps" in parts else "unknown"
     location = "XboxGames installation" if "xboxgames" in parts else (
         "Steam library installation" if "steamapps" in parts else "selected installation")
+    # Never downgrade a previously identified build, including admin handoff.
+    recheck_trial = isinstance(previous, TrialTarget)
+    allow_trial = transfer and (previous is None or recheck_trial)
     try:
-        package = xbox_package_for(path)
+        if "steamapps" in parts and store == "xbox":
+            raise ValueError("Conflicting storefronts")
+        package = xbox_package_for(path, allow_trial=allow_trial)
         if package is not None:
+            if allow_trial and recheck_trial and isinstance(package, XboxPackage):
+                return TrialTarget("xbox", (path, package.package_full_name))
             return package
         if store == "xbox":
             raise BuildSourceUnavailable(f"The {location} does not match the registered Xbox package. "
                                          "Check the installation in the Xbox app or use a supported offline transfer.",
                                          reason="invalid", store=store)
-        build = _reader.read(path, SCHEMA, cancelled)
+        build = _reader.read(path, SCHEMA, cancelled, allow_trial=allow_trial and store == "steam",
+                             recheck_trial=recheck_trial)
         if build.storefront != "steam":
             raise ValueError("Not the registered FH6 package")
         return build
@@ -248,11 +260,14 @@ def _exact_profile(build, status, raw):
 
 
 def _validate_trial(build, trial):
-    """A prior six-step result can be tested locally, never treated as an exact grant."""
+    """A six-step result can be tested locally, never treated as an exact grant."""
     if not isinstance(trial, dict) or set(trial) != {"build", "profile", "profile_id", "profile_sha256"}:
         raise ApprovalIssue("invalid")
-    source = type(build)(**trial["build"])
-    if (source.storefront != build.storefront or source.arch != build.arch or source.game != build.game
+    source = (XboxPackage if "package_full_name" in trial["build"] else Build)(**trial["build"])
+    if source.storefront != build.storefront:
+        raise ApprovalIssue("mismatch")
+    if not isinstance(build, TrialTarget) and (
+            type(source) is not type(build) or source.arch != build.arch or source.game != build.game
             or source.calibration_schema != build.calibration_schema
             or tuple(map(int, source.game_build.split("."))) >= tuple(map(int, build.game_build.split(".")))):
         raise ApprovalIssue("mismatch")
@@ -344,7 +359,35 @@ class ApprovalClient:
         return None
 
     def has_exact_cache(self, build):
-        return self._record(build) is not None
+        return not isinstance(build, TrialTarget) and self._record(build) is not None
+
+    def _latest_trial(self, target):
+        self.endpoint = "trial"
+        url = DEFAULT_RELAY_REMOTE_URL.rsplit("/", 1)[0] + "/builds/latest?" + urlencode({"storefront": target.storefront})
+        code, _, data = self.get(url, "", 4096)
+        if code in (502, 503, 504):
+            raise TemporaryOutage(code)
+        if code != 200:
+            raise ApprovalIssue("denied" if code in (401, 403) else "unavailable", code)
+        try:
+            status = json.loads(data.decode("utf-8"))
+            if not isinstance(status, dict) or type(status.get("protocol")) is not int or status["protocol"] != 1:
+                raise ApprovalIssue("invalid")
+            if set(status) == {"protocol", "state"} and status["state"] in ("unknown", "ambiguous"):
+                raise ApprovalIssue("no_trial" if status["state"] == "unknown" else "ambiguous")
+            if set(status) != {"protocol", "state", "trial"} or status["state"] != "trial":
+                raise ApprovalIssue("invalid")
+            trial = status["trial"]
+            profile = _validate_trial(target, trial)
+            # This identifies the source, not the running build. As with a
+            # community result the normal transfer validator tests it locally.
+            # A miss must reach ordinary recovery, not mark any build stale.
+            self.pin = json.dumps({**trial, "profile": profile, "source_only": True}, separators=(",", ":"))
+            return "candidate"
+        except ApprovalIssue:
+            raise
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ApprovalIssue("invalid") from exc
 
     def check(self, build):
         self.pin = ""
@@ -353,6 +396,8 @@ class ApprovalClient:
         self.endpoint = "status"
         if os.environ.get("KFPS_DISABLE_RTTI_UPDATE", "").strip().lower() in {"1", "on", "yes", "true"}:
             raise ApprovalIssue("disabled")
+        if isinstance(build, TrialTarget):
+            return self._latest_trial(build)
         prior = self._record(build)
         # Retire offline eligibility before consulting the relay. A crash or
         # write-protected receipt must not preserve a subsequently rejected grant.
