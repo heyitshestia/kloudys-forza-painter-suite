@@ -386,7 +386,7 @@ def main(*, workspace_runtime=None):
         "transfer": transfer, "generator": generation, "editor": editor,
         "liveries": full_livery, "offline": cgroup_library, "outputs": jsons,
         "garage": garage,
-        "community": community, "updater": updates, "runtime": runtime,
+        "community": community_gallery, "updater": updates, "runtime": runtime,
         "upscaler": upscaler,
         "background_remover": background_remover,
     })

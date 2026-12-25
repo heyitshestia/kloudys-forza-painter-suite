@@ -1,5 +1,21 @@
 .pragma library
 
+function downloadReason(code, ui) {
+    switch (code) {
+    case "authentication_required": return ui("Sign in with GitHub to download artwork.", "작품을 다운로드하려면 GitHub로 로그인하세요.")
+    case "username_required": return ui("Choose a username in Account to download artwork.", "작품을 다운로드하려면 계정에서 사용자 이름을 설정하세요.")
+    case "verified_required": return ui("Verified access is required. Check your progress in My uploads.", "Verified 권한이 필요합니다. 내 업로드에서 진행 상황을 확인하세요.")
+    case "supporter_required": return ui("This artwork requires Supporter access.", "이 작품은 서포터 권한이 필요합니다.")
+    case "account_suspended": return ui("Downloads are suspended for this account.", "이 계정의 다운로드가 정지되었습니다.")
+    case "client_update_required": return ui("Check for a KFPS update and refresh Community.", "KFPS 업데이트를 확인하고 커뮤니티를 새로고침하세요.")
+    case "policy_pending": return ui("Refresh Community to check your access.", "접근 권한을 확인하려면 커뮤니티를 새로고침하세요.")
+    case "unavailable": return ui("This artwork is not available for download.", "이 작품은 다운로드할 수 없습니다.")
+    case "restricted": return ui("Your account cannot download this artwork.", "이 계정으로는 이 작품을 다운로드할 수 없습니다.")
+    case "busy": return ui("Waiting for Community to finish.", "커뮤니티 작업이 끝날 때까지 기다려 주세요.")
+    default: return ""
+    }
+}
+
 function contribution(state, ui) {
     switch (state) {
     case "not_claimed": return ui("Authorship not claimed", "원작자 확인 전")

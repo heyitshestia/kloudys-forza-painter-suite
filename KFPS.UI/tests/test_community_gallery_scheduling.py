@@ -341,6 +341,76 @@ class GallerySchedulingTests(unittest.TestCase):
             self.settle()
             self.assertEqual(len(self.catalog_calls()), 2)
 
+    def test_download_gate_matches_session_selection_and_active_operation(self):
+        self.load([record()])
+        self.assertEqual(self.service.downloadBlock, "")
+        for field, reason in (("authenticated", "authentication_required"),
+                              ("usernameRequired", "username_required"), ("policyReady", "policy_pending")):
+            with self.subTest(field=field), patch.object(self.community, field, field == "usernameRequired"):
+                self.assertEqual(self.service.downloadBlock, reason)
+                self.service.download()
+                self.assertFalse(self.community.download_started.is_set())
+        self.load([record(supporter_only=True)])
+        self.assertEqual(self.service.downloadBlock, "supporter_required")
+        self.service.download()
+        self.load([record(starts_at=stamp(time.time()+600), ends_at=stamp(time.time()+900))])
+        self.assertEqual(self.service.downloadBlock, "unavailable")
+        self.service.download()
+        self.assertFalse(self.community.download_started.is_set())
+        self.load([record()])
+        self.client.release_action.clear()
+        self.service.toggle("favorites")
+        self.assertEqual(self.service.downloadBlock, "busy")
+        self.service.download()
+        self.assertFalse(self.community.download_started.is_set())
+        self.client.release_action.set()
+        self.settle()
+        self.community.release_download.clear()
+        self.service.download()
+        self.assertEqual(self.service.downloadBlock, "downloading")
+        self.assertTrue(self.service.downloadDiagnostics()["running"])
+        self.service.download()
+        self.community.release_download.set()
+        self.settle()
+        self.community.acceptGalleryDownload.assert_called_once()
+        self.assertEqual(self.service.downloadBlock, "")
+        self.assertIn("last=saved", self.service.downloadDiagnostics()["status"])
+
+    def test_report_retains_only_safe_download_reason_across_refresh_and_retry(self):
+        from kfps_ui.report_service import ReportService
+        from kfps_ui.log_service import LogService
+        from kfps_ui.support_report import build_support_report
+        root = Path(self.temp.name)
+        report = ReportService(self.community.paths, LogService(), SimpleNamespace(localVersion="test"))
+        self.addCleanup(report.close)
+        report.bind_support_context({"community": self.service})
+        self.load([record("private-title")])
+        for error, expected in (
+            (CommunityApiError(403, "verified_required", "private-message"), "HTTP 403 (verified_required)"),
+            (CommunityApiError(429, "private-code", "private-message"), "HTTP 429 (request_failed)"),
+            (CommunityApiError(0, "service_unavailable", "private-message"), "service_unavailable"),
+            (ValueError("private-message"), "validation"),
+            (PermissionError("private-path"), "local file"),
+        ):
+            with self.subTest(reason=expected), patch.object(self.community, "downloadGalleryVinyl", side_effect=error):
+                self.service.download()
+                self.settle()
+                self.service.refresh()
+                self.settle()
+                ctx = report._snapshot_support("community")
+                out = build_support_report(root, ctx, since=time.time()-60, collect=dict)
+                state = out["technical"]["states"]["community"]
+                self.assertIn("last=failed", state["status"])
+                self.assertIn(expected, state["lastError"])
+                self.assertNotIn("private-", str(out))
+                self.assertNotIn(self.client.token, str(out))
+        self.service.download()
+        self.settle()
+        self.assertFalse(report._snapshot_support("community")["services"]["community"]["lastError"])
+        with patch.object(self.service, "downloadDiagnostics", side_effect=RuntimeError("private-path")):
+            snapshot = report._snapshot_support("community")
+            self.assertEqual(snapshot["services"]["community"], {"status": "No Community snapshot"})
+
     def test_hiding_page_does_not_cancel_explicit_download_or_upload(self):
         self.load([record()])
         self.community.release_download.clear()
@@ -717,6 +787,7 @@ class GallerySchedulingTests(unittest.TestCase):
         self.settle()
         self.community.acceptGalleryDownload.assert_not_called()
         self.assertFalse(self.service.authenticated)
+        self.assertIn("last=access changed", self.service.downloadDiagnostics()["status"])
 
     def test_selection_change_rejects_old_preview_but_retains_catalog_images(self):
         self.load([record("first", preview_url="previews/first"), record("second", preview_url="previews/second")])

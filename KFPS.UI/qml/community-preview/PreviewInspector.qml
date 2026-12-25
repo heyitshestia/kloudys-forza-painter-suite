@@ -9,6 +9,8 @@ ColumnLayout {
     id: inspector
     property var artwork: preview.selected
     property var ui
+    readonly property bool liveGallery: typeof communityGalleryMode !== "undefined" && communityGalleryMode
+    readonly property string downloadBlock: liveGallery ? preview.downloadBlock : ""
     signal inspectImage(int index)
     signal reportRequested()
     signal removalRequested()
@@ -92,7 +94,7 @@ ColumnLayout {
             PreviewText { text: inspector.ui("Availability", "공개 기간"); textWeight: Font.DemiBold }
             PreviewText { text: inspector.artwork.window || inspector.ui("No expiry", "기한 없음"); Layout.fillWidth: true; color: Theme.muted; textSize: 13 }
             PreviewText { visible: inspector.artwork.state !== "available"; text: inspector.ui("Status: ", "상태: ") + (inspector.artwork.state || ""); color: Theme.warning; Layout.fillWidth: true }
-            PreviewText { visible: !!inspector.artwork.locked; text: preview.policyMode === "verified_v1" ? inspector.ui("Verified access is required for this restricted artwork. Your original-vinyl progress is shown in My uploads.", "이 제한 작품은 Verified 이용 권한이 필요합니다. 원본 비닐 진행 상황은 내 업로드에서 확인할 수 있습니다.") : inspector.ui("This server still requires Supporter access for restricted artwork.", "이 서버는 제한 작품에 기존 서포터 이용 권한을 요구합니다."); color: Theme.warning; Layout.fillWidth: true }
+            PreviewText { visible: !inspector.liveGallery && !!inspector.artwork.locked; text: PolicyText.downloadReason(preview.policyMode === "verified_v1" ? "verified_required" : "supporter_required", inspector.ui); color: Theme.warning; Layout.fillWidth: true }
             PreviewText { text: inspector.ui("License", "라이선스"); textWeight: Font.DemiBold }
             PreviewText { text: inspector.artwork.license || ""; Layout.fillWidth: true; color: Theme.muted; textSize: 13 }
             PreviewText { visible: !!inspector.artwork.warning; text: inspector.artwork.warning || ""; Layout.fillWidth: true; color: Theme.warning }
@@ -132,6 +134,14 @@ ColumnLayout {
 
         }
     }
+    PreviewText {
+        objectName: "DownloadReason"
+        Layout.fillWidth: true
+        visible: !!inspector.artwork.id && text.length > 0
+        text: PolicyText.downloadReason(inspector.downloadBlock, inspector.ui)
+        color: inspector.downloadBlock === "busy" ? Theme.muted : Theme.warning
+        textSize: 13
+    }
     Item {
         id: actions
         visible: !!inspector.artwork.id
@@ -141,8 +151,9 @@ ColumnLayout {
         PreviewPrimaryButton {
             id: downloadAction
             objectName: "Download"; anchors.left: parent.left; width: actions.actionWidth; height: parent.height
-            text: inspector.ui("Download", "다운로드")
-            enabled: preview.authenticated && !!inspector.artwork.downloadable && inspector.artwork.state === "available"
+            text: inspector.downloadBlock === "downloading" ? inspector.ui("Downloading...", "다운로드 중...") : inspector.ui("Download", "다운로드")
+            enabled: inspector.liveGallery ? !inspector.downloadBlock
+                                           : !preview.busy && preview.authenticated && !!inspector.artwork.downloadable && inspector.artwork.state === "available"
             toolTipText: text
             onClicked: preview.download()
         }

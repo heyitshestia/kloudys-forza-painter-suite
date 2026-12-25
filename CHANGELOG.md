@@ -1,5 +1,10 @@
 # Kloudy's FH6 Painter Changelog
 
+## 3.2.21
+
+- Can't download something from Community? KFPS will tell you why right above the Download button. If Community is still busy, the button will wait until it's ready instead of ignoring your click.
+- Still having trouble? Hit Report a problem and include technical details. I'll be able to see what happened on your last download attempt now.
+
 ## 3.2.20
 
 - Getting "FH6 source unavailable"? If KFPS can tell you're on Steam or Xbox but can't read the exact game version, it'll try the latest calibration for your store instead.

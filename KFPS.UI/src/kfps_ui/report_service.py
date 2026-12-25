@@ -86,6 +86,14 @@ class ReportService(QObject):
                   "candidateCount", "exportedCount", "skippedCount", "viewerReady", "packageAddError",
                   "dependenciesText", "pythonText", "runtimeText", "selectedPresetIndex", "liveLog")
         for name, service in self._services.items():
+            if name == "community":
+                # Gallery status text may contain paths, artwork titles or server replies.
+                if service is not None:
+                    try:
+                        context["services"][name] = service.downloadDiagnostics()
+                    except Exception:
+                        context["services"][name] = {"status": "No Community snapshot"}
+                continue
             values = {}
             for field in fields:
                 try:

@@ -26,6 +26,24 @@ from .community_tags import SUGGESTED_TAGS, MAX_TAGS, prepare_tags
 from .models import DictListModel
 
 
+def _download_failure(error):
+    """Keep only fixed categories and numeric codes in the support snapshot."""
+    if isinstance(error, CommunityApiError):
+        codes = {"authentication_required", "invalid_session", "session_expired", "supporter_required",
+                 "verified_required", "account_suspended", "client_update_required", "access_changed",
+                 "rate_limited", "artwork_not_found", "service_unavailable", "response_too_large",
+                 "untrusted_asset_url", "invalid_service_response"}
+        reason = error.code if error.code in codes else "request_failed"
+        return f"HTTP {error.status} ({reason})" if error.status else reason
+    if isinstance(error, OSError):
+        if getattr(error, "winerror", None) is not None:
+            return f"local file (WinError {error.winerror})"
+        return f"local file (errno {error.errno})" if error.errno is not None else "local file"
+    if isinstance(error, ValueError):
+        return "validation"
+    return "unexpected error"
+
+
 def png_thumbnail(raw, width=640, height=400):
     image = QImage.fromData(raw)
     if image.isNull():
@@ -110,6 +128,8 @@ class CommunityGalleryService(QObject):
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="community-gallery")
         self._completed.connect(self._finish, Qt.QueuedConnection)
         self._closed, self._message, self._error = False, "", False
+        self._download_result = "not attempted"
+        self._download_error = ""
         self._pending, self._ignored = None, []
         self._render_session, self._render_id = None, ""
         self._render_generation = 0
@@ -261,16 +281,25 @@ class CommunityGalleryService(QObject):
 
     @Slot(int, object)
     def _finish(self, ident, value):
-        self._futures.pop(ident, None)
+        pending = self._futures.pop(ident, None)
         job = self._jobs.pop(ident, None)
         if job is None: return
         epoch, callback, quiet, snapshot = job
         if not quiet: self._active = max(0, self._active - 1)
+        download = pending and pending[1] == "download"
         if epoch != self._epoch or self._closed or snapshot != self.community.accessSnapshot():
+            if download:
+                self._download_result = "access changed"
             self.changed.emit()
             return
+        if download:
+            if isinstance(value, Exception):
+                self._download_result = "failed"
+                self._download_error = "Community download failed: " + _download_failure(value)
+            else:
+                self._download_result = "saved"
         if isinstance(value, Exception):
-            logging.warning("Community gallery operation failed: %s", value)
+            logging.warning("Community gallery operation failed: %s", self._download_error if download else value)
             if not quiet: self._message, self._error = str(value), True
             if isinstance(value, CommunityApiError) and value.status in {401, 403, 409, 426}:
                 self.community.refreshAccount()
@@ -1083,9 +1112,34 @@ class CommunityGalleryService(QObject):
             validate_full_livery_package(path)
         return raw
 
+    @Property(str, notify=changed)
+    def downloadBlock(self):
+        if not self._selected: return "no_selection"
+        if not self.community.authenticated: return "authentication_required"
+        if self.community.usernameRequired: return "username_required"
+        if not self.policyReady: return "policy_pending"
+        if self._selected.get("state") != "available" or self._selected.get("id") not in self._records:
+            return "unavailable"
+        if not self._selected.get("downloadable"):
+            reason = self._selected.get("restrictionReason")
+            return reason if reason in {"authentication_required", "verified_required", "supporter_required",
+                                        "account_suspended", "client_update_required", "unavailable"} else "restricted"
+        if self._download_result == "in progress": return "downloading"
+        return "busy" if self.busy else ""
+
+    def downloadDiagnostics(self):
+        # Never serialize a selection, credentials, raw exception, or gallery message.
+        account = ("signed_out" if not self.community.authenticated else
+                   "username_required" if self.community.usernameRequired else "signed_in")
+        kind = self._selected.get("kind")
+        kind = kind if kind in ("vinyl", "livery") else "none"
+        return {"status": f"account={account}; selection={kind}; download={self.downloadBlock or 'ready'}; "
+                          f"last={self._download_result}",
+                "running": self._download_result == "in progress", "lastError": self._download_error}
+
     @Slot()
     def download(self):
-        if self.busy or not self.authenticated or not self._selected.get('downloadable'): return
+        if self._closed or self.downloadBlock: return
         record = dict(self._records[self._selected['id']])
         client = self.community.sessionClient()
         def fetch():
@@ -1104,7 +1158,9 @@ class CommunityGalleryService(QObject):
             self.community.acceptGalleryDownload(result)
             if record.get('kind') == 'livery': self.liveryDownloaded.emit()
             self._notice('Downloaded to your library.', '라이브러리에 다운로드했습니다.')
-        self._call(fetch, done)
+        self._download_error = ""
+        self._download_result = "in progress"
+        self._call(fetch, done, scope="download")
 
     @Slot()
     def openDownloads(self): self.community.openDownloadedFolder()

@@ -203,6 +203,45 @@ def native():
             item = self.find(name)
             self.assertTrue(self.expression("contentItem.implicitWidth <= availableWidth + 2", item), name)
 
+        def test_public_download_and_access_hints(self):
+            self.gallery.filter("scope", "Browse")
+            self.wait()
+            self.gallery.select("restricted")
+            self.assertFalse(self.find("Download").isEnabled())
+            hint = self.find("DownloadReason")
+            self.assertIn("Verified", hint.property("text"))
+            self.assertTrue(hint.isVisible())
+            self.gallery.select("one")
+            self.assertFalse(hint.isVisible())
+            self.click("Download")
+            self.wait()
+            self.assertFalse(self.gallery.hasError, self.gallery.status)
+            path = Path(self.service.downloadedPath)
+            self.assertTrue(path.is_relative_to(Path(self.fixture.temp.name)))
+            self.assertEqual(path.read_bytes(), self.fixture.peer.raw)
+            manifest = json.loads(path.with_suffix(".community.manifest.json").read_bytes())
+            self.assertEqual(manifest["content_sha256"], hashlib.sha256(self.fixture.peer.raw).hexdigest())
+            self.assertIn("last=saved", self.gallery.downloadDiagnostics()["status"])
+            self.service.signOut()
+            self.wait()
+            self.gallery.select("one")
+            self.assertFalse(self.find("Download").isEnabled())
+            self.assertTrue(hint.isVisible())
+            self.assertIn("GitHub", hint.property("text"))
+            self.screenshot("download-signed-out")
+            self.view.resize(960, 720)
+            for language in ("en", "ko"):
+                self.gallery.settings.communityLanguage = language
+                self.gallery.changed.emit()
+                QTest.qWait(60)
+                self.assertIn("GitHub", hint.property("text"))
+                self.assertTrue(self.expression("paintedWidth <= width + 1 && paintedHeight <= height + 1", hint))
+                button = self.find("Download")
+                self.assertLessEqual(hint.mapToScene(QPointF(0, hint.height())).y(),
+                                     button.mapToScene(QPointF(0, 0)).y())
+                self.check_button_fit("Download")
+                self.screenshot(f"download-signed-out-{language}-960")
+
         def test_claim_workflow_assertion_results_and_opaque_titles(self):
             self.assertTrue(settle(lambda: bool(self.gallery.images._images)),
                             (self.gallery.status, self.gallery._image_pending, self.messages[-3:]))
